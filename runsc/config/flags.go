@@ -187,6 +187,14 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.String("TESTONLY-autosave-image-path", "", "TEST ONLY; enable auto save for syscall tests and set path for state file.")
 	flagSet.Bool("TESTONLY-autosave-resume", false, "TEST ONLY; enable auto save and resume for syscall tests and set path for state file.")
 
+	// DetVisor: deterministic simulation mode flags. These flags are part of
+	// the Phase 0 skeleton and have no effect when --deterministic=false (the
+	// default). They are propagated to subprocesses via the standard ToFlags /
+	// NewFromFlags serialisation mechanism alongside all other Config fields.
+	flagSet.Bool("deterministic", false, "enable deterministic simulation mode (DetVisor). When true, the sandbox uses a seeded virtual clock, seeded entropy, and a deterministic cooperative scheduler. Two runs with the same --seed value will produce byte-identical execution. Has no effect when false (default).")
+	flagSet.Uint64("seed", 0, "global RNG and scheduler seed for deterministic simulation mode (--deterministic). Ignored when --deterministic=false.")
+	flagSet.Var(timeModePtr(TimeModeLogical), "time-mode", "virtual-clock advancement strategy for deterministic simulation mode (--deterministic). Values: logical (default, fixed logical increment per scheduling step), quiescence (additionally jumps the clock to the next pending deadline when all tasks are blocked). Ignored when --deterministic=false.")
+
 	RegisterDeprecatedFlags(flagSet)
 }
 

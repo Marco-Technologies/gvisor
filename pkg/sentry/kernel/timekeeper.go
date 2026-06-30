@@ -38,6 +38,24 @@ type Timekeeper struct {
 	// It is set only once, by SetClocks.
 	clocks sentrytime.Clocks `state:"nosave"`
 
+	// det is the deterministic virtual timeline used in DetVisor mode.
+	// When non-nil, GetTime returns virtual nanoseconds from det instead of
+	// sampling the host clock, and NewTimer/AfterFunc route to the matching
+	// SyntheticClock on det so that all timers are driven by explicit
+	// AdvanceTo calls rather than real wall time.
+	//
+	// det is nil in normal (non-deterministic) mode; all existing host-clock
+	// paths are byte-for-byte unchanged when det == nil.
+	//
+	// Save/restore note: det is tagged nosave because VirtualTimeline
+	// contains SyntheticClock fields (including a sync.Mutex) that are
+	// themselves nosave, and because the deterministic simulation driver
+	// reconstructs the timeline from scratch on restore — the same way
+	// SetClocks reconstructs monotonicOffset. A restored Sentry in det mode
+	// must call SetDeterministicTimeline again after load (analogous to the
+	// existing SetClocks-after-load requirement).
+	det *ktime.VirtualTimeline `state:"nosave"`
+
 	// realtimeClock is a ktime.Clock based on timekeeper's Realtime.
 	realtimeClock *timekeeperClock
 
@@ -170,10 +188,89 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 	}
 }
 
+// SetDeterministicTimeline installs a VirtualTimeline as the time source for
+// this Timekeeper, enabling DetVisor deterministic-simulation mode.
+//
+// When vt is non-nil:
+//   - GetTime returns virtual nanoseconds directly from vt.Monotonic() /
+//     vt.Realtime(), bypassing host clock sampling and the monotonicOffset /
+//     monotonicLowerBound logic entirely.
+//   - timekeeperClock.NewTimer routes to the matching SyntheticClock so that
+//     all task timers are driven by explicit AdvanceTo calls (Phase 2c/3).
+//   - AfterFunc (used by netstack) routes to vt.Monotonic().
+//   - The periodic host-sampling VDSO updater goroutine is NOT started; the
+//     VDSO param page is written once with both clocks marked not-ready
+//     (monotonicReady=0, realtimeReady=0), causing the guest libc VDSO fast
+//     path to fall back to the clock_gettime syscall, which is intercepted by
+//     the Sentry and routed to GetTime → virtual time.
+//
+// SetDeterministicTimeline must be called after SetClocks, since SetClocks
+// calls startUpdater and initialises internal state. The caller must pass the
+// same *VDSOParamPage that was passed to SetClocks so that the not-ready write
+// overwrites the host-sampled params written by startUpdater.
+//
+// Passing vt == nil is a no-op (no-op on repeated calls is intentional for
+// save/restore symmetry; the caller simply does not call this method on a
+// non-deterministic restore).
+func (t *Timekeeper) SetDeterministicTimeline(vt *ktime.VirtualTimeline, params *VDSOParamPage) {
+	if vt == nil {
+		return
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	// Stop the host-sampling updater goroutine started by SetClocks. The
+	// deterministic clock never needs host-time samples.
+	t.stopUpdater()
+
+	t.det = vt
+
+	// Reset bootTime into the virtual realtime domain. SetClocks captured
+	// bootTime from the host realtime clock (before det was installed), but
+	// realtime now comes from the virtual timeline. /proc/uptime, /proc/stat
+	// btime, and task start times are all computed as realtime.Sub(bootTime),
+	// so a host-domain bootTime against a virtual-domain realtime yields a
+	// nonsensical (negative, non-deterministic) result. Anchoring bootTime to
+	// the virtual realtime epoch makes uptime start at 0 and advance only with
+	// virtual time.
+	t.bootTime = vt.Realtime().Now()
+
+	// Write the VDSO param page with both clocks marked not-ready (all fields
+	// zero). This matches the initial "not ready" state set in SetClocks when
+	// restoring (params.Write(func() vdsoParams { return vdsoParams{} })).
+	//
+	// With monotonicReady=0 and realtimeReady=0, the guest VDSO implementation
+	// (vdso/vdso_time.cc) treats both clocks as unavailable and falls back to
+	// the clock_gettime syscall. The syscall is intercepted by the Sentry and
+	// routed through GetTime, which (with det != nil) returns virtual
+	// nanoseconds from the VirtualTimeline — giving fully deterministic time
+	// to guest applications without any RDTSC-based interpolation.
+	//
+	// RDTSC-direct reads (raw rdtsc instruction, not via VDSO) still reflect
+	// host TSC and are a documented v1 limitation; full fidelity requires KVM
+	// TSC trapping (v2+).
+	if err := params.Write(func() vdsoParams {
+		return vdsoParams{} // monotonicReady=0, realtimeReady=0
+	}); err != nil {
+		log.Warningf("Timekeeper.SetDeterministicTimeline: unable to mark VDSO params not-ready: %v", err)
+	}
+}
+
 // startUpdater starts an update goroutine that keeps the clocks updated.
 //
 // mu must be held.
 func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
+	if t.det != nil {
+		// DetVisor deterministic mode: never run the host-sampling updater.
+		// SetDeterministicTimeline stopped it and marked the VDSO params
+		// not-ready; leaving them not-ready forces the guest VDSO to fall back
+		// to the clock_gettime syscall, which GetTime services from the virtual
+		// timeline. resumeTimeLocked (Kernel.Start / unpause) calls ResumeUpdates
+		// → startUpdater on the normal run path, so without this guard the host
+		// updater would restart and overwrite the params with live host time.
+		return
+	}
 	if t.stop != nil {
 		// Timekeeper already started
 		return
@@ -266,6 +363,23 @@ func (t *Timekeeper) ResumeUpdates(params *VDSOParamPage) {
 
 // GetTime returns the current time in nanoseconds.
 func (t *Timekeeper) GetTime(c sentrytime.ClockID) (int64, error) {
+	// Deterministic mode: bypass host clock sampling entirely.
+	// det is set once by SetDeterministicTimeline and never cleared, so a
+	// non-nil load here is safe without any lock. The monotonicOffset /
+	// monotonicLowerBound logic is intentionally skipped — virtual time is
+	// always exact and never needs bounding or offset adjustment.
+	if t.det != nil {
+		switch c {
+		case sentrytime.Monotonic:
+			return t.det.Monotonic().Now().Nanoseconds(), nil
+		case sentrytime.Realtime:
+			return t.det.Realtime().Now().Nanoseconds(), nil
+		default:
+			return 0, fmt.Errorf("Timekeeper.GetTime: unsupported clock ID %v", c)
+		}
+	}
+
+	// Normal (non-deterministic) host-clock path — byte-for-byte unchanged.
 	if t.clocks == nil {
 		if t.restored == nil {
 			panic("Timekeeper used before initialized with SetClocks")
@@ -326,6 +440,18 @@ func (tc *timekeeperClock) Now() ktime.Time {
 
 // NewTimer implements ktime.Clock.NewTimer.
 func (tc *timekeeperClock) NewTimer(l ktime.Listener) ktime.Timer {
+	// In deterministic mode, delegate to the appropriate SyntheticClock so
+	// that timers fire on explicit AdvanceTo calls rather than on real wall
+	// time. This is the critical wiring that makes task blocking timers
+	// (blockingTimer, POSIX interval timers, etc.) virtual.
+	if tc.tk.det != nil {
+		switch tc.c {
+		case sentrytime.Monotonic:
+			return tc.tk.det.Monotonic().NewTimer(l)
+		case sentrytime.Realtime:
+			return tc.tk.det.Realtime().NewTimer(l)
+		}
+	}
 	return ktime.NewSampledTimer(tc, l)
 }
 
@@ -352,6 +478,20 @@ func (t *Timekeeper) NowMonotonic() tcpip.MonotonicTime {
 
 // AfterFunc implements tcpip.Clock.
 func (t *Timekeeper) AfterFunc(d time.Duration, f func()) tcpip.Timer {
+	// In deterministic mode, source the timer from det.Monotonic() so that
+	// netstack timers (TCP retransmit, keepalive, etc.) are driven by virtual
+	// time rather than real wall time. The monotonicClock.Now() call in
+	// detTcpipTimer.Reset is correct here: since det != nil, monotonicClock.Now()
+	// calls GetTime(Monotonic) → det.Monotonic().Now(), giving virtual time.
+	if t.det != nil {
+		timer := &detTcpipTimer{
+			detClock: t.det.Monotonic(),
+			monoNow:  t.monotonicClock,
+			fn:       f,
+		}
+		timer.Reset(d)
+		return timer
+	}
 	timer := &timekeeperTcpipTimer{
 		clock: t.monotonicClock,
 		fn:    f,
@@ -435,6 +575,100 @@ func (r *timekeeperTcpipTimer) NotifyTimer(exp uint64) {
 	// goroutine. We also must call r.stopExpired() rather than r.Stop(), since
 	// the latter might cancel an unrelated call to r.Reset() that happens
 	// between now and when this goroutine runs.
+	thisReset := r.resets
+	go func() {
+		r.stopExpired(thisReset)
+		r.fn()
+	}()
+}
+
+var _ tcpip.Timer = (*detTcpipTimer)(nil)
+
+// detTcpipTimer implements tcpip.Timer for deterministic mode by wrapping a
+// ktime.Timer sourced from a SyntheticClock (det.Monotonic()). It mirrors the
+// contract of timekeeperTcpipTimer but uses the ktime.Timer interface (which
+// both SampledTimer and SyntheticTimer satisfy) so it works with SyntheticTimer
+// returned by SyntheticClock.NewTimer.
+//
+// Like timekeeperTcpipTimer, Stop/Reset after expiry is handled via a goroutine
+// (Listener.NotifyTimer cannot call Timer methods due to lock ordering).
+type detTcpipTimer struct {
+	// detClock is det.Monotonic(); used in Reset to create new timers.
+	// immutable after construction.
+	detClock *ktime.SyntheticClock
+
+	// monoNow is the timekeeperClock for monotonic; used to read Now() for
+	// computing the deadline. In det mode, monotonicClock.Now() → GetTime →
+	// det.Monotonic().Now(), so this is always virtual time.
+	// immutable after construction.
+	monoNow *timekeeperClock
+
+	// fn is the callback to invoke on expiry.
+	// immutable after construction.
+	fn func()
+
+	// mu protects t and resets.
+	mu detTcpipTimerMutex
+
+	// t is the current live timer. nil iff Stop has been called.
+	// +checklocks:mu
+	t ktime.Timer
+
+	// resets counts Reset calls; used to discard stale expiry notifications.
+	// +checklocks:mu
+	resets int
+}
+
+// Stop implements tcpip.Timer.Stop.
+func (r *detTcpipTimer) Stop() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.t == nil {
+		return false
+	}
+	_, lastSetting := r.t.Set(ktime.Setting{}, nil)
+	r.t.Destroy()
+	r.t = nil
+	return lastSetting.Enabled
+}
+
+// stopExpired is equivalent to Stop, but is called from the goroutine spawned
+// in NotifyTimer to clean up the timer after expiry.
+func (r *detTcpipTimer) stopExpired(reset int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.t == nil || r.resets != reset {
+		return
+	}
+	r.t.Destroy()
+	r.t = nil
+}
+
+// Reset implements tcpip.Timer.Reset.
+func (r *detTcpipTimer) Reset(d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.t == nil {
+		// Create a new SyntheticTimer from det.Monotonic().
+		r.t = r.detClock.NewTimer(r)
+	}
+	r.t.Set(ktime.Setting{
+		Enabled: true,
+		Next:    r.monoNow.Now().Add(d),
+	}, r.incResets)
+}
+
+func (r *detTcpipTimer) incResets() {
+	r.resets++
+}
+
+// NotifyTimer implements ktime.Listener.NotifyTimer.
+func (r *detTcpipTimer) NotifyTimer(exp uint64) {
+	// Same goroutine pattern as timekeeperTcpipTimer: cannot call Timer
+	// methods from within NotifyTimer due to lock ordering.
 	thisReset := r.resets
 	go func() {
 		r.stopExpired(thisReset)

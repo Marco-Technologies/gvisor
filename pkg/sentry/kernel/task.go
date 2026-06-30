@@ -608,6 +608,24 @@ type Task struct {
 	blockingTimerListener ktime.Listener      `state:"nosave"`
 	blockingTimerChan     <-chan struct{}     `state:"nosave"`
 
+	// detSchedTID is the task ID used with the deterministic cooperative
+	// scheduler (pkg/sentry/detsched). It equals the task's TID in the root
+	// PID namespace (set once at the start of Task.run, never changed), or 0
+	// if deterministic mode is not active. Storing it here avoids a
+	// TaskSet.mu lock acquisition in the hot block() path.
+	detSchedTID uint64 `state:"nosave"`
+
+	// schedWakeCh is a buffered(1) channel used to signal the deterministic
+	// scheduler that this task is runnable again after a TaskStop (vforkStop,
+	// group-stop, ptrace-stop, etc.). In det mode, doStop() Parks on this
+	// channel instead of blocking on endStopCond while holding the run token.
+	// The stop-end path (endStopLocked) non-blocking-sends on this channel so
+	// the scheduler's len()-poll sees the task become runnable.
+	//
+	// Initialized unconditionally in Task.run() (cheap; harmless in non-det
+	// mode). Buffered so a stop-end that races with Park cannot lose the wake.
+	schedWakeCh chan struct{} `state:"nosave"`
+
 	// futexWaiter is used for futex(FUTEX_WAIT) syscalls.
 	//
 	// futexWaiter is exclusive to the task goroutine.

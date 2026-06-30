@@ -40,6 +40,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -65,6 +66,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/hostcpu"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/detsched"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
@@ -448,6 +450,37 @@ type Kernel struct {
 	// DomainNamePoller is notified when the system domainname changes in *any*
 	// UTS namespace.
 	DomainNamePoller vfs.DynamicBytesPoller
+
+	// deterministic is true when the Kernel is running in DetVisor deterministic-
+	// simulation mode (--deterministic). It is set once before any task goroutine
+	// starts and is never cleared, so it is safe to read without any lock via
+	// the Deterministic() accessor.
+	//
+	// We use atomicbitops.Bool rather than a plain bool to make concurrent reads
+	// from different goroutines race-detector-clean (the goroutine that calls
+	// SetDeterministic may be different from the goroutines that call
+	// Deterministic()). In practice the field is written before tasks start and
+	// read only after that point, so a plain bool would also be safe, but
+	// atomicbitops.Bool costs nothing extra and is the idiomatic gVisor pattern.
+	//
+	// deterministic is not saved; deterministic mode is a boot-time flag and the
+	// caller must re-set it after restore (analogous to how SetDeterministicTimeline
+	// must be re-called after restore). Since it is nosave, it is excluded from
+	// the state file and defaults to false on restore until explicitly set.
+	deterministic atomicbitops.Bool `state:"nosave"`
+
+	// detSched is the deterministic cooperative scheduler used in DetVisor mode.
+	// When non-nil, exactly one task goroutine may execute sentry/application code
+	// at a time; tasks hand off the run token at block/yield/exit points.
+	//
+	// detSched is nil in normal (non-deterministic) mode. All detsched.Scheduler
+	// methods are no-ops on a nil receiver, so call sites that unconditionally
+	// invoke detSched methods require no extra nil-check.
+	//
+	// detSched is not saved; it is re-created by SetDeterministic on each boot
+	// (analogous to det in Timekeeper). Its onQuiesce callback advances the
+	// virtual timeline (k.timekeeper.det) to the next deadline.
+	detSched *detsched.Scheduler `state:"nosave"`
 }
 
 // InitKernelArgs holds arguments to Init.
@@ -1428,11 +1461,56 @@ func (k *Kernel) Start() error {
 	}
 
 	k.started = true
-	k.cpuClockTickTimer = time.NewTimer(linux.ClockTick)
-	k.runningTasksMu.Lock()
-	k.cpuClockTickerRunning = true
-	k.runningTasksMu.Unlock()
-	go k.runCPUClockTicker()
+	// In deterministic mode, skip the CPU clock ticker entirely. The ticker
+	// drives host-time-based preemption and CPU accounting, both of which are
+	// incompatible with virtual-time determinism. Task CPU accounting still
+	// functions (incRunningTasks/decRunningTasks still track task goroutine
+	// states), but the host-time clock advancement and platform.Context.Preempt
+	// calls from the ticker are suppressed.
+	//
+	// pauseTimeLocked waits for cpuClockTickerRunning to become false; in det
+	// mode it never becomes true, so pauseTimeLocked will not deadlock.
+	if !k.deterministic.Load() {
+		k.cpuClockTickTimer = time.NewTimer(linux.ClockTick)
+		k.runningTasksMu.Lock()
+		k.cpuClockTickerRunning = true
+		k.runningTasksMu.Unlock()
+		go k.runCPUClockTicker()
+	} else {
+		// Deterministic mode: set GOMAXPROCS=1 as defense-in-depth. With a
+		// single OS thread serving all goroutines, the Go runtime cannot run
+		// two task goroutines on separate CPUs concurrently even if we miss a
+		// token-handoff point. Correctness depends on the explicit token
+		// discipline, not on GOMAXPROCS, but GOMAXPROCS=1 eliminates a whole
+		// class of races from missed handoffs.
+		//
+		// GC, finalizers, and sentry-internal goroutines (watchdog, netstack)
+		// still run — GOMAXPROCS=1 bounds the number of simultaneously-running
+		// goroutines on OS threads, but the Go scheduler still multiplexes all
+		// goroutines on that one thread. Non-task goroutines run between task
+		// goroutine switches, which is correct.
+		//
+		// This is set here (in Start) rather than in SetDeterministic to avoid
+		// reducing test-binary parallelism when SetDeterministic is called in
+		// unit tests that do not call Start.
+		runtime.GOMAXPROCS(1)
+		log.Infof("DetVisor: GOMAXPROCS set to 1 (deterministic mode defense-in-depth)")
+	}
+	if k.detSched != nil {
+		// Start a lightweight goroutine that detects deterministic deadlock:
+		// all tasks blocked, no timers pending, onQuiesce returned false.
+		// In this state grantNextLocked has set detSched.Deadlocked() = true and
+		// all task goroutines are sleeping in Park forever. The monitor goroutine
+		// polls Deadlocked() with a short sleep (only executes when the system is
+		// fully quiescent, so a 1 ms sleep is negligible) and kills the sandbox
+		// with a descriptive log message.
+		//
+		// Polling interval is 1 ms. This is acceptable because:
+		//   (a) In GOMAXPROCS=1 mode the monitor goroutine only runs when no task
+		//       goroutine is running (i.e. when deadlock has already occurred).
+		//   (b) Deadlock is a terminal state — the sandbox exits immediately.
+		go k.runDetDeadlockMonitor()
+	}
 	// If k was created by LoadKernelFrom, timers were stopped during
 	// Kernel.SaveTo and need to be resumed. If k was created by NewKernel,
 	// this is a no-op.
@@ -1547,7 +1625,12 @@ func (k *Kernel) incRunningTasks() {
 			k.runningTasksMu.Unlock()
 			return
 		}
-		if !k.cpuClockTickerRunning {
+		// In deterministic mode, the CPU clock ticker is never started (see
+		// Kernel.Start), so cpuClockTickTimer is nil and cpuClockTickerRunning is
+		// always false. Skip the entire ticker-management block to avoid a nil
+		// dereference and to ensure cpuClockTickerRunning is never set to true
+		// (which would cause pauseTimeLocked to hang waiting for it to become false).
+		if !k.cpuClockTickerRunning && k.cpuClockTickTimer != nil {
 			select {
 			case tickTime := <-k.cpuClockTickTimer.C:
 				// Rearm the timer since we consumed the wakeup. Estimate how much time
@@ -1862,6 +1945,116 @@ func (k *Kernel) RealtimeClock() ktime.SampledClock {
 // MonotonicClock returns the application CLOCK_MONOTONIC clock.
 func (k *Kernel) MonotonicClock() ktime.SampledClock {
 	return k.timekeeper.monotonicClock
+}
+
+// Deterministic returns true if the Kernel is running in DetVisor
+// deterministic-simulation mode. It is safe to call from any goroutine.
+func (k *Kernel) Deterministic() bool {
+	return k.deterministic.Load()
+}
+
+// SetDeterministic enables deterministic-simulation mode and creates the
+// cooperative run-token scheduler seeded with seed. It must be called before
+// any task goroutine starts (i.e., before Kernel.Start). It is idempotent.
+//
+// The onQuiesce callback passed to the scheduler advances the virtual timeline
+// (k.timekeeper.det) to the next pending timer deadline, which fires a timer
+// and makes at least one blocked task's wake channel ready. onQuiesce is called
+// under the scheduler lock, so it must NOT re-enter the scheduler.
+//
+// In addition to cooperative token handoff, GOMAXPROCS is set to 1 as
+// defense-in-depth against concurrent execution by the Go runtime. Correctness
+// depends on the explicit handoff, not on GOMAXPROCS, but having both layers
+// reduces the blast radius of any missed handoff site.
+func (k *Kernel) SetDeterministic(seed uint64) {
+	if k.deterministic.Load() {
+		// Idempotent — already enabled; do not recreate the scheduler.
+		return
+	}
+	k.deterministic.Store(true)
+
+	// Build the onQuiesce callback. This closure captures k; the inner access
+	// k.timekeeper.det is guarded by a nil-check on k.timekeeper so that unit
+	// tests that create a bare &Kernel{} (without a real Timekeeper) can still
+	// exercise the scheduler machinery safely.
+	//
+	// In production k.timekeeper is always non-nil by the time SetDeterministic
+	// is called (it is set in NewKernel / InitKernelArgs before Start is called).
+	//
+	// The closure MUST NOT call any detsched method (it runs under the
+	// scheduler lock — see detsched.grantNextLocked comment).
+	onQuiesce := func() bool {
+		if k.timekeeper == nil {
+			return false
+		}
+		vt := k.timekeeper.det
+		if vt == nil {
+			return false
+		}
+		d, ok := vt.NextDeadline()
+		if !ok {
+			return false
+		}
+		// AdvanceTo fires timers (buffered channel sends) synchronously. It does
+		// NOT call any detsched method, so re-entry is not possible.
+		// See ktime/virtual_timeline.go AdvanceTo → SyntheticClock.Store →
+		// SyntheticTimer.setTimeLocked → listener.NotifyTimer → channel send.
+		vt.AdvanceTo(d)
+		return true
+	}
+
+	k.detSched = detsched.NewScheduler(seed, onQuiesce)
+	// GOMAXPROCS(1) is set in Start() rather than here to avoid reducing
+	// parallelism during Kernel construction and in unit tests that call
+	// SetDeterministic without starting the kernel.
+}
+
+// DetSched returns the deterministic cooperative scheduler, or nil if
+// deterministic mode is not enabled. A nil *detsched.Scheduler is a valid
+// disabled sentinel — all methods on it are no-ops.
+func (k *Kernel) DetSched() *detsched.Scheduler {
+	return k.detSched
+}
+
+// exitCodeDetDeadlock is the exit code used when the deterministic scheduler
+// detects a deadlock (all tasks BLOCKED, no pending timer, onQuiesce=false).
+// It is distinct from the generic failure code (1) so that a test harness or
+// CI tool can unambiguously identify a deterministic-deadlock outcome without
+// parsing log output.
+//
+// Value 86 was chosen to be outside the range of common Unix exit codes
+// (0-2, 126-128) and POSIX signal-death codes (128+N), and is unlikely to
+// collide with application exit codes.
+const exitCodeDetDeadlock = 86
+
+// runDetDeadlockMonitor polls the deterministic scheduler for deadlock and
+// terminates the process when detected. It runs as a background goroutine only
+// in deterministic mode.
+//
+// Deadlock in this context means: all registered tasks are BLOCKED, no wake
+// channel is ready (no timer is pending), and the onQuiesce callback returned
+// false — i.e., there is no pending virtual-time deadline that can unblock
+// anyone. Once the scheduler is in this terminal state, grantNextLocked is a
+// no-op, so task goroutines sleeping in Park will never be granted the token.
+//
+// We use os.Exit rather than k.Kill because Kill sends signals to tasks,
+// which can only be processed when a task goroutine runs — but in a deadlocked
+// scheduler, task goroutines can never acquire the token to run. os.Exit is
+// the only reliable way to terminate the sandbox in this state.
+func (k *Kernel) runDetDeadlockMonitor() {
+	for {
+		time.Sleep(time.Millisecond)
+		if k.detSched.Deadlocked() {
+			// The scheduler is in a terminal state: all tasks are BLOCKED,
+			// no wake channels are ready, and onQuiesce returned false. Task
+			// goroutines are sleeping in Park forever and cannot be signaled
+			// via k.Kill() (Kill sends signals, but tasks can never acquire
+			// the token to process them). os.Exit is the only way out.
+			d, s := k.detSched.DecisionDigest()
+			log.Warningf("DetVisor: DETERMINISTIC-DEADLOCK digest=0x%016x steps=%d — all tasks blocked, no pending timer", d, s)
+			os.Exit(exitCodeDetDeadlock)
+		}
+	}
 }
 
 // Syslog returns the syslog.

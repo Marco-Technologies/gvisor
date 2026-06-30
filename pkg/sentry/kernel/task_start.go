@@ -468,6 +468,59 @@ func (t *Task) Start(tid ThreadID) {
 	if t.runState == nil {
 		return
 	}
+
+	// DetVisor Phase 3b: register the child with the deterministic scheduler
+	// SYNCHRONOUSLY on the PARENT (or kernel-init) goroutine, BEFORE the child
+	// goroutine is launched below.
+	//
+	// Why this ordering matters: when a task vforks, the parent releases the
+	// run-token and Parks immediately after returning from the clone syscall.
+	// The scheduler's grant logic then looks for another runnable task. If the
+	// child's goroutine has not yet called Register (because GOMAXPROCS=1 means
+	// the Go runtime hasn't scheduled it yet), the scheduler finds no runnable
+	// task, triggers onQuiesce, and — if no timers are pending — latches a
+	// terminal "deterministic deadlock". Moving Register here (to the parent's
+	// goroutine, before `go t.run()`) guarantees the child is in the runnable
+	// set when the parent Parks.
+	//
+	// Happens-before guarantee: Task.Start() is called by the parent during the
+	// clone syscall (or by the kernel-init path in Kernel.Start /
+	// Kernel.StartProcess). In all paths, Start() completes before the parent
+	// can reach the point where it releases the token and Parks. The `go t.run()`
+	// launch happens after Register returns, so the child goroutine will see a
+	// fully initialized detSchedTID and schedWakeCh.
+	//
+	// Lock safety: Register only takes the detsched-internal mutex (detSched.mu),
+	// which is independent of all kernel locks (TaskSet.mu, signalHandlers.mu,
+	// etc.). Start() may be called while ts.mu and signalHandlers.mu are held
+	// (as in the newTask path), but Register never tries to acquire any of those
+	// locks. There is no circular dependency.
+	//
+	// Non-det path: when detSched is nil, detSched.Enabled() is false and
+	// Register is a no-op (nil-receiver). schedWakeCh is initialized
+	// unconditionally because doStop() references it in both modes and the
+	// allocation is trivially cheap.
+	t.schedWakeCh = make(chan struct{}, 1)
+	if t.k.detSched.Enabled() {
+		// Always compute the root-namespace TID directly rather than trusting
+		// the tid parameter (callers vary: Kernel.Start uses t.ThreadID() which
+		// is the task's own-namespace TID; task_clone and Kernel.StartProcess
+		// use Root.IDOfTask). Using Root.IDOfTask here makes this code
+		// correct regardless of which caller convention is used.
+		//
+		// IDOfTask acquires TaskSet.mu.RLock; this is safe because Start() is
+		// called after assignTIDsLocked has committed (which writes under mu),
+		// so the root TID is guaranteed non-zero at this point.
+		rootTID := uint64(t.k.tasks.Root.IDOfTask(t))
+		if rootTID == 0 {
+			// A zero root-NS TID means the task is not visible in the root PID
+			// namespace, which should never happen in a DetVisor sandbox.
+			panic("detvisor: Task.Start: task has no TID in root PID namespace; cannot register with deterministic scheduler")
+		}
+		t.detSchedTID = rootTID
+		t.k.detSched.Register(rootTID)
+	}
+
 	t.goroutineStopped.Add(1)
 	t.tg.liveGoroutines.Add(1)
 	t.tg.pidns.owner.runningGoroutines.Add(1)

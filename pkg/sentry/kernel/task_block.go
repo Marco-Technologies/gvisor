@@ -96,6 +96,20 @@ func (t *Task) BlockWithDeadlineFrom(C <-chan struct{}, clock ktime.Clock, haveD
 		return t.blockWithDeadlineFromSampledClock(C, c, deadline)
 	}
 
+	// Non-SampledClock: use the generic per-block timer path (clock.NewTimer).
+	return t.blockWithDeadlineGeneric(C, clock, deadline)
+}
+
+// blockWithDeadlineGeneric blocks t until it is woken by C, the given deadline
+// expires, or t is interrupted, using a freshly-allocated timer from clock.
+//
+// This is the correct path for any clock that is not a ktime.SampledClock
+// (e.g. SyntheticClock) and also for SampledClocks in deterministic mode
+// (where the reusable t.blockingTimer / SetClock fast-path is intentionally
+// bypassed so that all timers are rooted on the virtual SyntheticClock).
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) blockWithDeadlineGeneric(C <-chan struct{}, clock ktime.Clock, deadline ktime.Time) error {
 	// Start the timeout timer.
 	timer := clock.NewTimer(t.blockingTimerListener)
 	defer timer.Destroy()
@@ -119,6 +133,18 @@ func (t *Task) BlockWithDeadlineFrom(C <-chan struct{}, clock ktime.Clock, haveD
 }
 
 func (t *Task) blockWithDeadlineFromSampledClock(C <-chan struct{}, clock ktime.SampledClock, deadline ktime.Time) error {
+	// In deterministic mode, bypass the reusable t.blockingTimer / SetClock
+	// fast path and use the generic clock.NewTimer path instead. This is
+	// necessary because timekeeperClock.NewTimer routes to the virtual
+	// SyntheticClock (det.Monotonic()) when det is set, whereas SetClock is a
+	// SampledTimer-specific method that SyntheticTimer does not implement.
+	//
+	// The non-deterministic path (det == nil) is byte-for-byte unchanged.
+	if t.k.Deterministic() {
+		return t.blockWithDeadlineGeneric(C, clock, deadline)
+	}
+
+	// Non-deterministic fast path: reuse t.blockingTimer via SetClock.
 	// Start the timeout timer.
 	t.blockingTimer.SetClock(clock, ktime.Setting{
 		Enabled: true,
@@ -178,6 +204,77 @@ func (t *Task) block(C <-chan struct{}, timerChan <-chan struct{}) error {
 	t.prepareSleep()
 	defer t.completeSleep()
 
+	// DetVisor Phase 3b: deterministic blocking path.
+	//
+	// In det mode, replace the random three-way select below with a
+	// deterministic Park. Park releases the run token and blocks the task
+	// goroutine until the scheduler grants the token back — which happens
+	// only when at least one of the wake channels is ready (len(ch) > 0).
+	// On return, we drain in FIXED PRIORITY ORDER (C → interruptChan →
+	// timerChan) so that the choice among simultaneously-ready channels is
+	// deterministic (not Go's random select).
+	//
+	// Lock ordering: Park is called after prepareSleep() and before any
+	// further lock acquisition. prepareSleep() calls accountTaskGoroutineEnter
+	// which does not hold any kernel locks at return. Park blocks the goroutine
+	// without acquiring any detsched-external locks, so no inversion is
+	// possible.
+	//
+	// Non-deterministic path: the existing random select below is unchanged.
+	//
+	// detSchedTID is set by run() to the root PID namespace TID (non-zero for
+	// task goroutines in det mode, zero otherwise). Zero → fall through to the
+	// non-det select, matching pre-existing behavior for any non-task callers.
+	tid := t.detSchedTID
+	if tid != 0 {
+		// Build the wake set. C and interruptChan are always present.
+		// timerChan may be nil (when called from block(C, nil)).
+		// Park requires buffered channels; all three are buffered size 1
+		// (verified: futex.go:240, waiter.go:195, ktime.go:386,
+		// task.go:107).
+		wake := make([]<-chan struct{}, 0, 3)
+		wake = append(wake, C)
+		wake = append(wake, t.interruptChan)
+		if timerChan != nil {
+			wake = append(wake, timerChan)
+		}
+
+		// Park releases the token and blocks until the scheduler grants it
+		// back. On return, the task is RUNNING again and at least one wake
+		// channel has len > 0.
+		t.k.detSched.Park(tid, wake)
+
+		// Drain in fixed priority order (deterministic choice).
+		// Each select uses a non-blocking receive so we can inspect all
+		// channels before committing to one.
+		select {
+		case <-C:
+			return nil
+		default:
+		}
+		select {
+		case <-t.interruptChan:
+			// Ensure interrupted() returns true on the next check.
+			t.interruptSelf()
+			return linuxerr.ErrInterrupted
+		default:
+		}
+		if timerChan != nil {
+			select {
+			case <-timerChan:
+				return linuxerr.ETIMEDOUT
+			default:
+			}
+		}
+		// UNREACHABLE: the deterministic scheduler (Park) only grants the
+		// run token to this task when at least one of its wake channels has
+		// len > 0, and only this task goroutine drains its own channels.
+		// Reaching here means the scheduler's invariant was violated.
+		panic("detsched: block() resumed with no ready wake channel (C/interrupt/timer) — scheduler invariant violated")
+	}
+
+	// Non-deterministic path: the original random select.
+	//
 	// If the request is not completed, but the timer has already expired,
 	// then ensure that we run through a scheduler cycle. This is because
 	// we may see applications relying on timer slack to yield the thread.

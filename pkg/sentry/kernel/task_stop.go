@@ -181,6 +181,18 @@ func (t *Task) endStopLocked() {
 		panic(fmt.Sprintf("Invalid stopCount: %d", newval))
 	} else if newval == 0 {
 		t.endStopCond.Signal()
+		// DetVisor deterministic mode: also signal schedWakeCh so the
+		// scheduler's len()-poll sees the parent task become runnable.
+		// schedWakeCh is buffered(1); this non-blocking send never blocks
+		// the caller (who holds signalHandlers.mu) and never calls into
+		// the scheduler (no lock inversion). endStopCond.Signal() above
+		// is harmless in det mode.
+		if t.k.detSched.Enabled() && t.schedWakeCh != nil {
+			select {
+			case t.schedWakeCh <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 

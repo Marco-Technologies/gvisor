@@ -453,6 +453,23 @@ type Config struct {
 	// once their current RPC finishes. Setting this to 0 closes idle clients
 	// immediately.
 	ControlRPCStopTimeout time.Duration `flag:"control-rpc-stop-timeout"`
+
+	// Deterministic enables deterministic simulation mode (DetVisor). When
+	// true, the sandbox uses a seeded virtual clock, seeded entropy, and a
+	// deterministic cooperative scheduler so that two runs with the same
+	// --seed produce byte-identical execution. Has no effect when false.
+	Deterministic bool `flag:"deterministic"`
+
+	// DetSeed is the global RNG/scheduler seed used when --deterministic is
+	// set. A value of 0 with --deterministic=false is the default no-op state.
+	DetSeed uint64 `flag:"seed"`
+
+	// TimeMode selects the virtual-clock advancement strategy when
+	// --deterministic is set. "logical" advances time by a fixed logical
+	// increment per scheduling step; "quiescence" additionally jumps the
+	// virtual clock to the next pending deadline whenever all tasks are
+	// blocked (discrete-event simulation). Ignored when --deterministic=false.
+	TimeMode TimeMode `flag:"time-mode"`
 }
 
 // Validate checks that the Config is in a consistent state, e.g. that no
@@ -1346,4 +1363,54 @@ func (xd *XDP) Set(input string) error {
 		return fmt.Errorf("invalid --xdp value: %q", input)
 	}
 	return nil
+}
+
+// TimeMode selects the virtual-clock advancement strategy used by
+// DetVisor's deterministic simulation mode (enabled via --deterministic).
+type TimeMode int
+
+const (
+	// TimeModeLogical advances the virtual clock by a small fixed logical
+	// increment at each scheduling step, guaranteeing monotonic progress.
+	// This is the default and simplest mode.
+	TimeModeLogical TimeMode = iota
+
+	// TimeModeQuiescence additionally jumps the virtual clock forward to the
+	// next pending deadline whenever all tasks are simultaneously blocked
+	// (discrete-event / advance-on-quiescence simulation). This enables
+	// nanosleep / futex-timeout workloads to complete without burning wall time.
+	TimeModeQuiescence
+)
+
+func timeModePtr(v TimeMode) *TimeMode {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (m *TimeMode) Set(v string) error {
+	switch v {
+	case "logical":
+		*m = TimeModeLogical
+	case "quiescence":
+		*m = TimeModeQuiescence
+	default:
+		return fmt.Errorf("invalid time mode %q; valid values are: logical, quiescence", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (m *TimeMode) Get() any {
+	return *m
+}
+
+// String implements flag.Value.
+func (m TimeMode) String() string {
+	switch m {
+	case TimeModeLogical:
+		return "logical"
+	case TimeModeQuiescence:
+		return "quiescence"
+	}
+	panic(fmt.Sprintf("invalid time mode %d", m))
 }

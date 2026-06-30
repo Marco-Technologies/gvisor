@@ -170,7 +170,21 @@ type ThreadGroup struct {
 	timerMu threadGroupTimerMutex `state:"nosave"`
 
 	// ITIMER_* timers:
-	itimerRealTimer    *ktime.SampledTimer
+	//
+	// itimerRealTimer is typed as ktime.Timer (interface) rather than
+	// *ktime.SampledTimer so that in DetVisor deterministic mode the field can
+	// hold a *ktime.SyntheticTimer returned by timekeeperClock.NewTimer when
+	// the virtual timeline is active.  All call sites use only ktime.Timer
+	// interface methods (Destroy, Pause, Resume, Clock, Get, Set).
+	//
+	// Stateify note: both *ktime.SampledTimer and *ktime.SyntheticTimer are
+	// +stateify savable and implement ktime.Timer, so the interface field is
+	// saved correctly via dynamic-type dispatch in both modes. In deterministic
+	// mode, save/restore of timers whose clock is a SyntheticClock has the same
+	// known limitations as the VirtualTimeline itself (det is nosave; the
+	// caller must re-establish the timeline after restore), which is an
+	// accepted prototype-phase caveat.
+	itimerRealTimer    ktime.Timer
 	itimerRealListener itimerRealListener
 	itimerVirtTimer    ktime.SyntheticTimer
 	itimerVirtListener itimerVirtListener
@@ -310,7 +324,13 @@ func (k *Kernel) NewThreadGroup(pidns *PIDNamespace, sh *SignalHandlers, termina
 		ioUsage:                 &usage.IO{},
 		limits:                  limits,
 	}
-	tg.itimerRealTimer = ktime.NewSampledTimer(k.timekeeper.monotonicClock, &tg.itimerRealListener)
+	// Use timekeeperClock.NewTimer instead of ktime.NewSampledTimer so that in
+	// DetVisor deterministic mode, NewTimer routes to det.Monotonic().NewTimer
+	// (returning a *ktime.SyntheticTimer driven by AdvanceTo) rather than
+	// creating a host-wall-time *ktime.SampledTimer.  In non-deterministic mode,
+	// timekeeperClock.NewTimer delegates to ktime.NewSampledTimer, so behavior
+	// is byte-for-byte unchanged.
+	tg.itimerRealTimer = k.timekeeper.monotonicClock.NewTimer(&tg.itimerRealListener)
 	tg.itimerRealListener.tg = tg
 	tg.itimerVirtTimer.Init(&tg.appCPUClock, &tg.itimerVirtListener)
 	tg.itimerVirtListener.tg = tg

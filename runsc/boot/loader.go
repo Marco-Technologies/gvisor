@@ -18,6 +18,7 @@ package boot
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"strconv"
@@ -49,6 +50,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -210,6 +212,18 @@ func (s loaderState) String() string {
 type Loader struct {
 	// k is the kernel.
 	k *kernel.Kernel
+
+	// det is the deterministic virtual timeline used in DetVisor mode
+	// (--deterministic). It is nil when not in deterministic mode.
+	//
+	// det is stashed here so that the Phase 2c/3 simulation driver goroutine
+	// (advance-on-quiescence) can reach the timeline without needing to
+	// thread it through every call site. The driver will be wired in a later
+	// phase; for now this field is set and available for future use.
+	//
+	// Ownership: Loader owns the timeline for its lifetime. The Timekeeper
+	// holds a non-owning reference (via SetDeterministicTimeline).
+	det *ktime.VirtualTimeline
 
 	// ctrl is the control server.
 	ctrl *controller
@@ -516,6 +530,19 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("setting up rand: %w", err)
 	}
 
+	// DetVisor Phase 1: replace the central entropy source with a deterministic
+	// keystream reader keyed by args.Conf.DetSeed. This must happen before any
+	// subsystem draws randomness (kernel creation, platform creation, timekeeper,
+	// netstack) so that all subsequent calls to pkg/rand.Read / rand.Reader
+	// produce a reproducible byte stream.
+	//
+	// WARNING: This is not cryptographically secure and must never be enabled in
+	// production. It is gated exclusively by the --deterministic flag.
+	if args.Conf.Deterministic {
+		rand.UseDeterministic(args.Conf.DetSeed)
+		log.Infof("DetVisor: deterministic entropy enabled (seed=0x%x)", args.Conf.DetSeed)
+	}
+
 	if err := usage.Init(); err != nil {
 		return nil, fmt.Errorf("setting up memory usage: %w", err)
 	}
@@ -658,7 +685,37 @@ func New(args Args) (*Loader, error) {
 	// Create timekeeper.
 	tk := kernel.NewTimekeeper()
 	params := kernel.NewVDSOParamPage(l.k.MemoryFile(), vdso.ParamPage.FileRange())
+	// SetClocks is always called with calibrated host clocks. In deterministic
+	// mode, SetDeterministicTimeline (below) immediately stops the updater
+	// goroutine started by SetClocks and overwrites the VDSO params to mark
+	// both clocks not-ready, so the host-sampled clocks are never observed by
+	// the guest. SetClocks is still needed to initialise the Timekeeper's
+	// internal state (monotonicOffset, bootTime, restored channel, etc.).
 	tk.SetClocks(time.NewCalibratedClocks(), params)
+
+	if args.Conf.Deterministic {
+		// Build a VirtualTimeline whose monotonic clock starts at 0 and
+		// realtime clock starts at a fixed deterministic epoch.
+		//
+		// detEpochNS is the fixed realtime epoch for all deterministic runs,
+		// chosen as 2024-01-01T00:00:00Z in nanoseconds since the Unix epoch.
+		// Using a fixed constant (rather than the host's current time) is the
+		// key to cross-run reproducibility: two runs with the same seed will
+		// observe identical realtime values regardless of when they execute.
+		//
+		// A future --det-epoch flag may override this value to allow the
+		// operator to set a custom deterministic epoch (e.g., to match the
+		// timestamp of a specific recorded run).
+		const detEpochNS = int64(1704067200) * int64(1e9) // 2024-01-01T00:00:00Z
+
+		vt := ktime.NewVirtualTimeline(0, detEpochNS)
+		tk.SetDeterministicTimeline(vt, params)
+		l.det = vt
+		// TODO(detvisor/phase2c): Wire the advance-on-quiescence driver here.
+		// The driver will call vt.NextDeadline() / vt.AdvanceTo() when
+		// kernel.Kernel.runningTasks drops to zero. See phase2-virtual-clock-design.md,
+		// Task 2c. For now, l.det is stashed for the driver to use when wired.
+	}
 
 	if err := enableStrace(args.Conf); err != nil {
 		return nil, fmt.Errorf("enabling strace: %w", err)
@@ -740,6 +797,20 @@ func New(args Args) (*Loader, error) {
 
 	if err := registerFilesystems(l.k, &l.root); err != nil {
 		return nil, fmt.Errorf("registering filesystems: %w", err)
+	}
+
+	// DetVisor Phase 2c: set the Kernel.deterministic flag so that blocking
+	// helpers (BlockWithTimeout, BlockWithDeadline, etc.) and interval timer
+	// creation sites route through the virtual SyntheticClock path rather than
+	// the reusable SampledTimer fast path.
+	//
+	// This must be called after k.Init (which constructs the Kernel) and
+	// before any task goroutine starts.  SetDeterministicTimeline was called
+	// earlier on the Timekeeper (before Init), so by the time SetDeterministic
+	// is called here the virtual timeline is already in place.
+	if args.Conf.Deterministic {
+		l.k.SetDeterministic(args.Conf.DetSeed)
+		log.Infof("DetVisor: Kernel deterministic flag set; cooperative scheduler and virtual clock active (seed=0x%x)", args.Conf.DetSeed)
 	}
 
 	// Turn on packet logging if enabled.
@@ -1680,6 +1751,22 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 	// Wait for container.
 	l.k.WaitExited()
 
+	// DetVisor Phase 5: emit the determinism digest once, after all tasks have
+	// exited and the grant stream is complete, but before Destroy() tears down
+	// the scheduler. This is the ideal point because:
+	//   - k.WaitExited() guarantees no more task goroutines are running, so
+	//     no further grantNextLocked calls can happen — the digest is final.
+	//   - The log line is emitted exactly once per sandbox lifetime, in the
+	//     normal exit path AND in any error path (boot.go calls WaitExit before
+	//     Destroy in every branch).
+	//   - It is strictly gated on k.Deterministic() so the non-det path is
+	//     completely unchanged (the nil DetSched() call returns (0,0) and is
+	//     never reached here anyway).
+	if l.k.Deterministic() {
+		digest, steps := l.k.DetSched().DecisionDigest()
+		log.Infof("DetVisor: determinism digest=0x%016x steps=%d", digest, steps)
+	}
+
 	return l.k.GlobalInit().ExitStatus()
 }
 
@@ -1706,6 +1793,23 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 			allowLiveTCPMigration:    conf.AllowLiveTCPMigration,
 			uid:                      uid,
 		}
+		if conf.Deterministic {
+			// DetVisor Phase 1: seed the netstack SecureRNG from a
+			// domain-separated sub-seed derived from DetSeed.
+			//
+			// We use a separate rand.NewDetReader rather than drawing from
+			// the shared pkg/rand.Reader so that the netstack RNG stream
+			// does not consume bytes from — or interfere with — the central
+			// entropy source used by getrandom(2), ASLR, UUIDs, etc.
+			//
+			// Sub-seed derivation: XOR DetSeed with the FNV-1a 64-bit
+			// offset basis (0xcbf29ce484222325) to create a domain tag.
+			// This guarantees the netstack key differs from the pkg/rand key
+			// (which is derived from DetSeed directly via expandSeed) even
+			// when DetSeed == 0.
+			const netstackDomain = uint64(0xcbf29ce484222325)
+			creator.secureRNG = rand.NewDetReaderForNetstack(conf.DetSeed ^ netstackDomain)
+		}
 		s, err := creator.newEmptySandboxNetworkStack()
 		if err != nil {
 			return nil, err
@@ -1728,6 +1832,17 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		icmp.NewProtocol4,
 		icmp.NewProtocol6,
 	}
+	// DetVisor Phase 1: when a deterministic SecureRNG is configured, pass it
+	// to the stack so that Stack.seed, tsOffsetSecret, seqnumSecret, and
+	// ephemeral port selection are all derived from the fixed seed.
+	// stack.Options.SecureRNG is nil by default; stack.New() falls back to
+	// cryptorand.Reader in that case, preserving the non-deterministic default.
+	//
+	// TODO(detvisor/phase2): Full TCP ISN determinism also requires that
+	// NowMonotonic returns a deterministic virtual time. The RNG-derived parts
+	// (Stack.seed, tsOffsetSecret, ephemeral ports) are seeded here; the
+	// clock-derived ISN component (tcp/connect.go uses stack.Clock().NowMonotonic)
+	// will be made deterministic in Phase 2 via the VirtualClocks injection.
 	s := netstack.NewStack(stack.New(stack.Options{
 		NetworkProtocols:   netProtos,
 		TransportProtocols: transProtos,
@@ -1740,6 +1855,7 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		AllowPacketEndpointWrite: c.allowPacketEndpointWrite,
 		AllowLiveTCPMigration:    c.allowLiveTCPMigration,
 		DefaultIPTables:          netfilter.DefaultLinuxTables,
+		SecureRNG:                c.secureRNG, // nil → default crypto/rand
 	}), c.uid.UniqueID())
 
 	if nftables.IsNFTablesEnabled() {
@@ -1784,6 +1900,12 @@ type sandboxNetstackCreator struct {
 	allowPacketEndpointWrite bool
 	allowLiveTCPMigration    bool
 	uid                      uniqueid.Provider
+	// secureRNG overrides the default crypto/rand-based secure RNG for the
+	// netstack when DetVisor deterministic mode is active. It is marked
+	// nosave because io.Reader implementations are not serialisable; after a
+	// restore the stack will fall back to the crypto/rand default (which is
+	// correct — restored sessions are not subject to determinism invariants).
+	secureRNG io.Reader `state:"nosave"`
 }
 
 // CreateStack implements kernel.NetworkStackCreator.CreateStack.

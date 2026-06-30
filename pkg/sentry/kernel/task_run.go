@@ -74,6 +74,24 @@ func (t *Task) run(threadID uintptr) {
 	// interrupted.
 	t.interruptSelf()
 
+	// DetVisor Phase 3b: cooperative single-run-token scheduler.
+	//
+	// Registration with the deterministic scheduler (Register, detSchedTID
+	// assignment, schedWakeCh initialization) was moved to Task.Start() so it
+	// runs synchronously on the PARENT goroutine before this goroutine is
+	// launched. See the comment in Task.Start() for the happens-before
+	// reasoning and lock-safety analysis.
+	//
+	// Here we only need to:
+	//   1. Defer Unregister so the scheduler is never left with a stale entry
+	//      for a dead goroutine (which would strand the run token forever).
+	//   2. Acquire the token before entering the run loop. In det mode this
+	//      blocks until the scheduler selects this task (the parent may have
+	//      already pre-granted it while parking). In non-det mode this is a
+	//      no-op (nil receiver).
+	defer t.k.detSched.Unregister(t.detSchedTID)
+	t.k.detSched.Acquire(t.detSchedTID)
+
 	for {
 		// Explanation for this ordering:
 		//
@@ -85,9 +103,30 @@ func (t *Task) run(threadID uintptr) {
 		//
 		//	- Task.Start won't start Task.run if t.runState is nil, so this
 		//		ordering is safe.
+		//
+		// DetVisor yield point: Release the token so the scheduler can pick
+		// another runnable task, then Acquire to get it back. This is the
+		// cooperative preemption point at each state-machine step (typically
+		// at syscall/fault return boundaries). In non-det mode this is a no-op.
+		//
+		// Deterministic cooperative yield point: release the run token and
+		// re-acquire it at the top of each run-loop iteration so the scheduler
+		// can pick another runnable task between state-machine steps. No-op on a
+		// nil (non-deterministic) detSched. The token is held across
+		// platform.Switch (inside execute) so guest execution is serialized.
+		//
+		// Internal stops (vfork/group/ptrace) entered via doStop release the
+		// token while parked (see doStop), so a stopped task no longer blocks
+		// the scheduler.
+		t.k.detSched.Release(t.detSchedTID)
+		t.k.detSched.Acquire(t.detSchedTID)
+
 		t.doStop()
 		t.runState = t.runState.execute(t)
 		if t.runState == nil {
+			// Task is exiting. Unregister (via defer) will release the token to
+			// the next runnable task. We do NOT call Release here; Unregister
+			// handles the handoff when the task is in RUNNING state.
 			t.accountTaskGoroutineEnter(TaskGoroutineNonexistent)
 			t.goroutineStopped.Done()
 			t.tg.liveGoroutines.Done()
@@ -120,6 +159,50 @@ func (t *Task) doStop() {
 	t.p.PrepareStop()
 	t.accountTaskGoroutineEnter(TaskGoroutineStopped)
 	defer t.accountTaskGoroutineLeave(TaskGoroutineStopped)
+
+	if t.k.detSched.Enabled() {
+		// DetVisor deterministic mode: we currently HOLD the run token.
+		// We must NOT block while holding the token (the child task needs
+		// it to exec and end our stop → deadlock). Instead, we release
+		// the token via Park and wake when the scheduler grants it back.
+		//
+		// Lock ordering: Park must be called holding NO kernel locks.
+		// We lock signalHandlers.mu only to read/re-read stopCount and
+		// to make runningGoroutines/goroutineStopped accounting atomic,
+		// then unlock before parking.
+		//
+		// Lost-wakeup safety: schedWakeCh is buffered(1). If the stop
+		// ends between our stopCount re-check and our Park call, the
+		// non-blocking send in endStopLocked latches in the buffer. Park
+		// will then find len(schedWakeCh)>0 and the scheduler selects us
+		// immediately on the next handoff. We re-check stopCount under
+		// the lock after Park returns to guard against spurious grants.
+		t.tg.signalHandlers.mu.Lock()
+		t.tg.pidns.owner.runningGoroutines.Add(-1)
+		defer t.tg.pidns.owner.runningGoroutines.Add(1)
+		t.goroutineStopped.Add(-1)
+		defer t.goroutineStopped.Add(1)
+		for t.stopCount.RacyLoad() > 0 {
+			// Unlock before parking: the stop-end signaller (endStopLocked)
+			// holds signalHandlers.mu to send on schedWakeCh, so we must
+			// not hold it while blocking in Park.
+			t.tg.signalHandlers.mu.Unlock()
+			t.k.detSched.Park(t.detSchedTID, []<-chan struct{}{t.schedWakeCh})
+			// Drain the wake channel (non-blocking) after being granted
+			// the token. The channel is buffered(1); if the signal arrived
+			// before or during Park the buffer holds exactly one item.
+			select {
+			case <-t.schedWakeCh:
+			default:
+			}
+			// Re-lock to re-check stopCount and maintain accounting invariant.
+			t.tg.signalHandlers.mu.Lock()
+		}
+		t.tg.signalHandlers.mu.Unlock()
+		return
+	}
+
+	// Non-deterministic path: unchanged byte-for-byte.
 	t.tg.signalHandlers.mu.Lock()
 	defer t.tg.signalHandlers.mu.Unlock()
 	t.tg.pidns.owner.runningGoroutines.Add(-1)
