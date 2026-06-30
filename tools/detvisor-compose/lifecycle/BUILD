@@ -1,0 +1,17 @@
+load("//tools:defs.bzl", "go_library")
+
+package(
+    default_applicable_licenses = ["//:license"],
+    licenses = ["notice"],
+)
+
+go_library(
+    name = "lifecycle",
+    srcs = ["lifecycle.go"],
+    visibility = ["//tools/detvisor-compose:__subpackages__"],
+    deps = [
+        "//tools/detvisor-compose/bundle",
+        "//tools/detvisor-compose/driver",
+        "//tools/detvisor-compose/spec",
+    ],
+)

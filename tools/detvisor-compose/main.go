@@ -1,0 +1,136 @@
+// Copyright 2024 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Binary detvisor-compose translates a compose-style JSON spec into a single
+// shared deterministic gVisor sandbox in which all services share one sentry
+// kernel (one scheduler, one virtual clock, one netstack).
+//
+// Usage:
+//
+//	detvisor-compose up   -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR]
+//	detvisor-compose down -f <spec.json> [--workdir DIR] [--runsc PATH]
+//
+// The spec format is documented in tools/detvisor-compose/spec/spec.go and a
+// sample spec is provided in tools/detvisor-compose/sample.json.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+
+	"gvisor.dev/gvisor/tools/detvisor-compose/lifecycle"
+)
+
+const usageText = `detvisor-compose — multi-container deterministic gVisor orchestrator
+
+Usage:
+  detvisor-compose up   -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR]
+  detvisor-compose down -f <spec.json> --workdir DIR [--runsc PATH]
+
+Commands:
+  up    Build OCI bundles from Docker images and launch all services in a single
+        shared deterministic gVisor sandbox. Blocks until all services exit or
+        until SIGINT/SIGTERM is received.
+
+  down  Force-delete all containers and remove the work directory. Requires the
+        same --workdir used during 'up'.
+
+Flags (shared):
+  -f / --file     Path to the JSON spec file. Required.
+  --runsc         Path to the runsc binary. Default: DETVISOR_RUNSC env var,
+                  then bazel-bin/runsc/runsc_/runsc, then runsc on PATH.
+  --workdir       Work directory for OCI bundles and runsc state. 'up' creates
+                  a temp dir if omitted; 'down' requires it explicitly.
+  --seed          Seed override (uint64). Overrides the spec's 'seed' field.
+                  Only relevant for 'up'.
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usageText)
+		os.Exit(1)
+	}
+
+	cmd := os.Args[1]
+	switch cmd {
+	case "up":
+		runUp(os.Args[2:])
+	case "down":
+		runDown(os.Args[2:])
+	case "-h", "--help", "help":
+		fmt.Print(usageText)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usageText)
+		os.Exit(1)
+	}
+}
+
+func runUp(args []string) {
+	fs := flag.NewFlagSet("up", flag.ExitOnError)
+	specFile := fs.String("f", "", "path to the JSON spec file (required)")
+	fs.StringVar(specFile, "file", "", "path to the JSON spec file (required)")
+	seed := fs.Uint64("seed", 0, "determinism seed (overrides spec)")
+	runscPath := fs.String("runsc", lifecycle.DefaultRunscPath(), "path to runsc binary")
+	workDir := fs.String("workdir", "", "work directory (default: temp dir)")
+
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintf(os.Stderr, "up: %v\n", err)
+		os.Exit(1)
+	}
+	if *specFile == "" {
+		fmt.Fprintln(os.Stderr, "up: -f <spec.json> is required")
+		fs.Usage()
+		os.Exit(1)
+	}
+
+	opts := lifecycle.UpOptions{
+		SpecPath:  *specFile,
+		WorkDir:   *workDir,
+		RunscPath: *runscPath,
+		Seed:      *seed,
+	}
+	if err := lifecycle.Up(opts); err != nil {
+		fmt.Fprintf(os.Stderr, "up: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runDown(args []string) {
+	fs := flag.NewFlagSet("down", flag.ExitOnError)
+	specFile := fs.String("f", "", "path to the JSON spec file (required)")
+	fs.StringVar(specFile, "file", "", "path to the JSON spec file (required)")
+	workDir := fs.String("workdir", "", "work directory used during 'up' (required)")
+	runscPath := fs.String("runsc", lifecycle.DefaultRunscPath(), "path to runsc binary")
+
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintf(os.Stderr, "down: %v\n", err)
+		os.Exit(1)
+	}
+	if *specFile == "" {
+		fmt.Fprintln(os.Stderr, "down: -f <spec.json> is required")
+		fs.Usage()
+		os.Exit(1)
+	}
+
+	opts := lifecycle.DownOptions{
+		SpecPath:  *specFile,
+		WorkDir:   *workDir,
+		RunscPath: *runscPath,
+	}
+	if err := lifecycle.Down(opts); err != nil {
+		fmt.Fprintf(os.Stderr, "down: %v\n", err)
+		os.Exit(1)
+	}
+}
