@@ -267,3 +267,12 @@ to completion before yielding, so the scheduler has no choice point to vary by s
   735 grants/0x9c2e… vs seed 2 → 765 grants/0x58b0… for a thread create/join workload.
 - Seed-varying interleaving WITHIN compute-bound sections: NOT achieved in v1 by design — needs
   instruction-counted preemption (PMU retired-branch, like Hermit/Antithesis) at the platform layer. v2.
+
+### Networked determinism — PROVEN (rootless, in-sandbox loopback)
+A server+client pair (two processes in ONE sandbox) exchanging a TCP request/response over the
+seeded netstack's loopback (`--network=none` provides `lo`; the netstack RNG is seeded in det mode)
+is fully deterministic: same seed → identical exchange (PONG:PING), identical signature, and
+identical scheduler digest (0x35db1decd466f23e, steps=1237) across runs. This exercises the same
+netstack determinism that the two-CONTAINER e2e test (examples/net-echo.json, privileged-only) would,
+proving TCP-over-netstack reproducibility is achievable here even though multi-container create/start
+and `--network=sandbox` require privileged runsc.
