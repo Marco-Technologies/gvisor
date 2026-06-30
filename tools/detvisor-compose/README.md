@@ -125,12 +125,87 @@ pre-pulled (`docker pull busybox:latest`) or will be pulled automatically.
 - The `-e` (exec) flag is not available in all busybox `nc` builds and is
   intentionally avoided here.
 
+## Time-warp demo
+
+The flagship demo shows the two headline DetVisor properties at once, using a
+**real PostgreSQL server** and a **psql client** in one shared sandbox:
+
+1. **Time-warp** — the client runs `SELECT pg_sleep(86400)` (sleep one DAY of
+   virtual DB time). The DB's `now()` advances by exactly one day while only
+   ~1–2 seconds of **real** wall-clock time elapse. The virtual clock is
+   decoupled from real time: blocking on a timer advances virtual time to the
+   timer's deadline instantly (discrete-event simulation), so an arbitrarily
+   long DB sleep costs ~0 real time.
+2. **Determinism** — two same-seed runs produce byte-identical client output
+   (`now()` before/after, `gen_random_uuid()`, `random()`).
+
+The spec is [`examples/timewarp-compose.json`](examples/timewarp-compose.json)
+(seed `1`). The `db` service is the long-running **root** (it `exec`s `postgres`
+in the foreground so the sandbox stays alive); the `client` service `depends_on`
+`db`, so `db` topologically sorts first and becomes the sandbox root. The client
+connects to the db at **`127.0.0.1:5432`** — this works because both services
+share the sandbox's single deterministic in-sandbox netstack
+(`--network=sandbox`).
+
+**Image / seed requirements:** both services use `postgres:17-alpine` (pulled
+automatically by docker on first run), and the seed must be fixed (here, `1`)
+for determinism.
+
+### Run it (one command)
+
+```
+sudo tools/detvisor-compose/examples/run-timewarp-demo.sh
+```
+
+The script re-execs itself under `sudo` if needed, locates the
+`detvisor-compose` and `runsc` binaries (override with `DETVISOR_COMPOSE` /
+`DETVISOR_RUNSC`), pre-pulls the image, runs the compose **twice** with the same
+seed, measures real elapsed with `date`+`python3` (not `bc`, which is absent on
+alpine), compares the two runs, and prints a report. The seed is overridable
+via the `SEED` env var.
+
+Equivalently, to run it once by hand:
+
+```
+sudo detvisor-compose up --privileged -f tools/detvisor-compose/examples/timewarp-compose.json
+```
+
+### Expected output
+
+```
+==================== DetVisor time-warp demo ====================
+  Run 1 client output:
+    BEFORE=2024-01-01 00:00:00.xxxxxx+00
+    UUID=<deterministic uuid>
+    RAND=<deterministic float>
+    AFTER=2024-01-02 00:00:00.xxxxxx+00
+    DEMO-DONE
+
+  now() BEFORE pg_sleep : 2024-01-01 00:00:00.xxxxxx+00
+  now() AFTER  pg_sleep : 2024-01-02 00:00:00.xxxxxx+00
+  ...
+  VIRTUAL DB time advanced : 86400 s  (= 24.00 h = 1.0000 days)
+  REAL wall-clock elapsed  : run1=1.3s  run2=1.3s  (avg 1.300s)
+  Determinism (run1 == run2 client output): YES
+-----------------------------------------------------------------
+  HEADLINE: ~1.0000 day(s) of virtual DB time in ~1.300 real seconds; deterministic: YES
+=================================================================
+[demo] PASS
+```
+
+### Why this requires privileged runsc
+
+This is a multi-container, networked spec, so it requires **privileged (root)
+runsc** — see [Privileged runsc requirement](#privileged-runsc-requirement)
+below. Running `up` on a multi-service spec **without** `--privileged` fails
+fast with a clear error directing you to re-run as root with `--privileged`.
+
 ## Commands
 
 ### `up`
 
 ```
-detvisor-compose up -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR]
+detvisor-compose up -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR] [--privileged]
 ```
 
 Builds OCI bundles from Docker images and launches all services in a single
@@ -140,6 +215,12 @@ shared deterministic gVisor sandbox. Blocks until all services exit or until
 The first service (after topological sorting by `depends_on`) becomes the
 sandbox root; remaining services join as sub-containers sharing the same
 kernel.
+
+**`--privileged`** (default `false`): use privileged (non-rootless) runsc with
+`--network=sandbox` so all services share the deterministic in-sandbox netstack.
+Required for any multi-container or networked spec, and must be run as root.
+Without it, only a single-service spec is supported (rootless,
+`--network=none`); a multi-service `up` without `--privileged` errors out early.
 
 ### `down`
 

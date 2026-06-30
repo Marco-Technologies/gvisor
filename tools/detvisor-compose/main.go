@@ -36,14 +36,15 @@ import (
 const usageText = `detvisor-compose — multi-container deterministic gVisor orchestrator
 
 Usage:
-  detvisor-compose up     -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR]
+  detvisor-compose up     -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR] [--privileged]
   detvisor-compose down   -f <spec.json> --workdir DIR [--runsc PATH]
   detvisor-compose verify -f <spec.json> [--runs N] [--seed S] [--runsc PATH] [--privileged]
 
 Commands:
   up      Build OCI bundles from Docker images and launch all services in a
           single shared deterministic gVisor sandbox. Blocks until all services
-          exit or until SIGINT/SIGTERM is received.
+          exit or until SIGINT/SIGTERM is received. Multi-container or networked
+          specs require --privileged (root) runsc (see --privileged).
 
   down    Force-delete all containers and remove the work directory. Requires
           the same --workdir used during 'up'.
@@ -62,11 +63,15 @@ Flags (shared):
                   a temp dir if omitted; 'down' requires it explicitly.
   --seed          Seed override (uint64). Overrides the spec's 'seed' field.
 
-Flags (verify only):
-  --runs          Number of runs to execute and compare. Default: 2.
+Flags (up and verify):
   --privileged    Use privileged (non-rootless) runsc with --network=sandbox.
                   Required for multi-container specs and specs that use the
-                  shared in-sandbox netstack. Must be run as root.
+                  shared in-sandbox netstack. Must be run as root. Without it,
+                  only single-service specs are supported (rootless,
+                  --network=none).
+
+Flags (verify only):
+  --runs          Number of runs to execute and compare. Default: 2.
 `
 
 func main() {
@@ -98,6 +103,7 @@ func runUp(args []string) {
 	seed := fs.Uint64("seed", 0, "determinism seed (overrides spec)")
 	runscPath := fs.String("runsc", lifecycle.DefaultRunscPath(), "path to runsc binary")
 	workDir := fs.String("workdir", "", "work directory (default: temp dir)")
+	privileged := fs.Bool("privileged", false, "use privileged (non-rootless) runsc with --network=sandbox (required for multi-container/networked specs; must be root)")
 
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintf(os.Stderr, "up: %v\n", err)
@@ -110,10 +116,11 @@ func runUp(args []string) {
 	}
 
 	opts := lifecycle.UpOptions{
-		SpecPath:  *specFile,
-		WorkDir:   *workDir,
-		RunscPath: *runscPath,
-		Seed:      *seed,
+		SpecPath:   *specFile,
+		WorkDir:    *workDir,
+		RunscPath:  *runscPath,
+		Seed:       *seed,
+		Privileged: *privileged,
 	}
 	if err := lifecycle.Up(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "up: %v\n", err)

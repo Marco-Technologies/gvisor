@@ -46,6 +46,14 @@ type UpOptions struct {
 
 	// Seed overrides the seed in the spec when non-zero.
 	Seed uint64
+
+	// Privileged controls whether privileged (root) runsc is used. When true,
+	// --rootless is omitted and --network=sandbox is used so all services share
+	// the deterministic in-sandbox netstack. When false, --rootless and
+	// --network=none are used; this only supports a single service because
+	// rootless runsc supports neither the multi-container create/start protocol
+	// nor --network=sandbox.
+	Privileged bool
 }
 
 // DownOptions controls the `down` command.
@@ -81,6 +89,20 @@ func Up(opts UpOptions) error {
 		return fmt.Errorf("resolving service order: %w", err)
 	}
 
+	// Multi-container sandboxes require privileged (root) runsc: rootless runsc
+	// supports neither the create/start multi-container protocol nor the shared
+	// --network=sandbox netstack. Fail early with a clear, actionable message
+	// rather than letting runsc emit a cryptic "Rootless mode not supported with
+	// create" error mid-launch.
+	if len(ordered) > 1 && !opts.Privileged {
+		return fmt.Errorf("spec has %d services but --privileged was not set: "+
+			"multi-container sandboxes and inter-service networking require "+
+			"privileged (root) runsc (rootless runsc supports neither "+
+			"multi-container create/start nor --network=sandbox). Re-run as root "+
+			"with --privileged, e.g. 'sudo detvisor-compose up --privileged -f %s'",
+			len(ordered), opts.SpecPath)
+	}
+
 	// Prepare work directory.
 	workDir, err := resolveWorkDir(opts.WorkDir)
 	if err != nil {
@@ -102,6 +124,7 @@ func Up(opts UpOptions) error {
 		RootDir:       runscRoot,
 		Seed:          s.Seed,
 		Deterministic: true,
+		Privileged:    opts.Privileged,
 	}
 
 	// Build all bundles before launching anything so that failures are caught
