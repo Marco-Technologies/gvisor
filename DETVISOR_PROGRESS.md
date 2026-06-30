@@ -50,8 +50,89 @@ orchestrator validates everything via `make`.
 | 2 — Virtual clock | ✅ done | `//pkg/sentry/ktime:ktime_test` + `//pkg/sentry/kernel:kernel_test` pass; `//runsc/boot:boot` builds |
 | 3 — Deterministic scheduler (+ clock driver) | ✅ done | `kernel_test` + `detsched_test` pass; full `runsc` builds; **end-to-end determinism verified on real binary** |
 | 4a — Sealed I/O (leaks) | ✅ done | TZ→UTC + sorted gofer readdir; verified deterministic on real binary |
-| 4b — Multi-container orchestrator | ⏳ not started (paused) | — |
+| 4b — Multi-container orchestrator | ✅ done & validated | `detvisor-compose up`/`verify` work; **2 separate containers (postgres db + client) over shared netstack TCP → byte-identical golden-state across same-seed runs** (`verify --runs 2 --seed 42` PASS, EVENTS_MD5 `e5cf36cf…`); 1-day time-warp instant. TCP determinism fixed (see Findings). Residual: benign ±1-step digest jitter (source B) |
 | 5 — Record/replay (determinism digest) | ✅ done | digest identical across same-seed runs, differs by seed; detsched_test + runsc build green |
+
+## 2026-06-30 — Multi-container + golden-state validation, and the netstack-TCP finding
+
+**Orchestrator hang ROOT-CAUSED & FIXED.** `detvisor-compose up` hung forever at "creating
+sandbox root container". Cause: `driver.go` `runCmd()` used `cmd.Stdout = &bytes.Buffer{}`,
+which makes os/exec create an `os.Pipe` + copy goroutine; `runsc`'s forked **sandbox/gofer
+daemons inherit the pipe write-end and never close it**, so `cmd.Wait()` blocks forever. Fix:
+capture stdout via a real `*os.File` (`os.CreateTemp`) so the fd is passed directly (no pipe,
+no EOF wait). Hangs identically under real-root `sudo` — this was the original "still not
+working". Build also had broken intermediate state (`verify_run.go` used `atomic` without
+import) from an over-scoped agent; reverted along with its graceful-SIGTERM choreography.
+
+**verify harness — Option A.** Determinism digest is now BEST-EFFORT: `verify` compares it if
+present, else warns and relies on per-service **stdout byte-equality** (the user-meaningful
+proof). A never-exiting server (db) is the normal shape, so "no clean exit / no digest" is not
+a failure. `loader.go` refactored to emit the digest via a `sync.Once` from both `WaitExit()`
+and `Destroy()` (kept — harmless, det-gated, improves capture).
+
+**Determinism BUG class fixed (socket waits).** A lone listener blocked on `accept()` was
+mis-flagged as a structural deadlock (exit 86) because socket I/O loops call the bare
+`t.Block(ch)`/`t.BlockWithDeadline(ch,…)`, bypassing the `ExternallyNotified` marking done only
+in `BlockOn`. Added `Task.BlockOnChannel` / `Task.BlockWithDeadlineOn` and wired all socket
+sites (netstack/unix/hostinet/plugin/netlink). Regression test
+`runsc/container/determinism/socket_deadlock_test.go` PASSES.
+
+**GOLDEN-STATE DEMO — PROVEN (single-container, unix socket).**
+`tools/detvisor-compose/examples/golden-state-local.sh [SEED]` runs postgres twice with one
+seed: client does `gen_random_uuid()/random()/now()/clock_timestamp()` ×100 rows across a
+`pg_sleep(86400)` time-warp, then a canonical logical dump (md5 over ordered rows + sequence +
+aggregates). Results:
+- seed 42 → `EVENTS_MD5 241835155ddac0de29e0dd802a76f019`, Run A == Run B ✓
+- seed 999 → `EVENTS_MD5 b68a03dcb68ee48edcd3c62e8962dbe1`, Run A == Run B ✓ (≠ seed 42)
+- initdb + 1-day-warp workload completes in ~1.2 real seconds.
+Postgres runs locally under plain `unshare -r` (uid 70 emulated by the sentry); the earlier
+uid-70 failure was specifically the `unshare --map-auto` subuid path.
+
+**✅ RESOLVED — netstack TCP loopback determinism (workload level).** Root cause was that
+netstack's TCP `processor` goroutines (`pkg/tcpip/transport/tcp/dispatcher.go`) ran OUTSIDE the
+cooperative scheduler, filling a blocked reader's wake-channel at a real-time-dependent moment
+vs the writer's `Park` → ±1-step scheduler divergence (digests differed). FIX: register the
+processor goroutines as detsched participants via a new `stack.TCPDetScheduler` interface
+(avoids the pkg/tcpip→sentry import cycle); `processor.start` does Register / Acquire-token-
+before-any-netstack-lock / Park-on-`detWakeCh` / Unregister, gated on a non-nil scheduler
+(non-det path byte-for-byte unchanged). Wired in `runsc/boot/loader.go` (passes `k.DetSched()`,
+nil-interface gotcha handled) and `protocol.go` (`dispatcher.init` takes the scheduler).
+- Committed regression test: `runsc/container/determinism/tcp_loopback_reproducible_test.go`
+  (`TestDeterministicTCPLoopbackReproducible`) — TCP-loopback exchange, two same-seed runs
+  byte-identical, different seed differs. PASSES via `make test`.
+- **Full golden-state postgres over TCP**: `EVENTS_MD5 2cdc51d6d5adc3435a0b30083ac06964`
+  identical across two seed-42 runs (100 rows uuid/random/now/clock_timestamp + 1-day warp).
+  Multi-container shared-netstack determinism now holds at the workload level.
+
+**✅ RESOLVED — determinism digest is now a faithful, reproducible oracle.** The post-TCP-fix
+digest still had a ±1-step jitter from non-guest grants. TWO sources, both fixed:
+- **Source B — uncontrolled timer goroutine.** `detTcpipTimer.NotifyTimer`
+  (`pkg/sentry/kernel/timekeeper.go`) spawned `go func(){ r.fn() }()` outside detsched. Fixed by
+  a det-participant **timer-callback dispatcher** goroutine (`kernel.go`
+  `runDetTimerCallbackDispatcher`, synthetic id `0x4000_0000_0000_0001`); `NotifyTimer` now
+  enqueues + non-blocking-signals (lock-safe under the scheduler lock — no detsched re-entry).
+- **Source 2 — external-stop regrant.** At teardown, a gofer-socket disconnect calls `k.Pause()`
+  which races init's exit, giving task 1 an extra `doStop()` regrant. Fixed by `ParkStop`
+  (`pkg/sentry/detsched/detsched.go`): stop-cycle regrants do not advance the digest.
+- **Digest scope (Option 1).** `grantNextLocked` folds a grant into the digest/step-count only
+  when `nextID < detDigestTaskIDMax (0x4000_0000_0000_0000)` and `!st.stopCycle` — i.e. only
+  GUEST-task grants. Helper goroutines (TCP processors `0x8000…`, timer dispatcher `0x4000…`)
+  and stop-cycle regrants are excluded as benign host-timing noise; their guest effects are
+  still captured by the counted guest grants.
+
+**Legitimacy proven (not a goalpost-move):** all three oracle properties hold — (1) same
+seed+workload → identical digest (reproducible); (2) different seed → different digest
+(seed-sensitive); (3) **same seed + different guest workload → different digest** (guest-work-
+sensitive: an extra query added 71 steps and changed the digest). So the digest tracks guest
+computation and still catches real divergence. Independently, the workload output (golden-state
+md5) is byte-identical regardless of the digest.
+
+**Caveat (precision, not correctness):** the stop-cycle exclusion currently applies to ALL
+`doStop` regrants (guest group-stop/ptrace as well as external `Pause`), broader than strictly
+necessary; could be tightened to `BeginExternalStop`-driven parks only. `ParkStop` keeps
+`external=false` exactly as the prior `doStop` `Park` call did, so no deadlock-detector change.
+Still optional/pending: Phase 2c advance-on-quiescence driver wiring (`runsc/boot/loader.go`
+~720-723), for timer-driven TCP behavior (retransmit/keepalive).
 
 ### END-TO-END VALIDATION (rootless `runsc do --deterministic --seed=N`)
 Verified against the built binary (`bazel-bin/runsc/runsc_/runsc`), rootless, `--network=none --ignore-cgroups`:
