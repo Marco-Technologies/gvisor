@@ -487,6 +487,17 @@ type Kernel struct {
 	// shutdown. It is created in SetDeterministic and is nil in non-deterministic
 	// mode. Not saved.
 	detPollerStop chan struct{} `state:"nosave"`
+
+	// detTimerDispStop is closed by Release to terminate the deterministic
+	// timer-callback dispatcher goroutine (see runDetTimerCallbackDispatcher)
+	// alongside the quiescence poller. Nil in non-deterministic mode.
+	detTimerDispStop chan struct{} `state:"nosave"`
+
+	// detTimerDispWake is a buffered (size 1) channel used to signal the det
+	// timer-callback dispatcher that at least one callback has been enqueued.
+	// It is also stored on k.timekeeper as detCBWake so that NotifyTimer can
+	// send to it without a direct Kernel reference.  Nil in non-det mode.
+	detTimerDispWake chan struct{} `state:"nosave"`
 }
 
 // InitKernelArgs holds arguments to Init.
@@ -1509,6 +1520,11 @@ func (k *Kernel) Start() error {
 		// the scheduler is idle with no pending timer and no outstanding
 		// external waiter. See runDetQuiescencePoller for the full contract.
 		go k.runDetQuiescencePoller()
+		// Start the det timer-callback dispatcher. It is a detsched participant
+		// that drains the Timekeeper's detCBQueue and executes callbacks while
+		// holding the run token, eliminating the ±1-step digest jitter that the
+		// old uncontrolled-goroutine path caused. See runDetTimerCallbackDispatcher.
+		go k.runDetTimerCallbackDispatcher()
 	}
 	// If k was created by LoadKernelFrom, timers were stopped during
 	// Kernel.SaveTo and need to be resumed. If k was created by NewKernel,
@@ -2004,6 +2020,20 @@ func (k *Kernel) SetDeterministic(seed uint64) {
 
 	k.detSched = detsched.NewScheduler(seed, onQuiesce)
 	k.detPollerStop = make(chan struct{})
+
+	// Allocate the timer-callback dispatcher channels and install the wake
+	// channel on the Timekeeper so NotifyTimer can signal the dispatcher
+	// without holding a Kernel reference. We do this in SetDeterministic
+	// rather than Start so the Timekeeper is ready before any timer fires.
+	//
+	// k.timekeeper may be nil in unit tests that call SetDeterministic on a
+	// bare &Kernel{} — guard to match the existing nil-check in onQuiesce.
+	wake := make(chan struct{}, 1)
+	k.detTimerDispWake = wake
+	k.detTimerDispStop = make(chan struct{})
+	if k.timekeeper != nil {
+		k.timekeeper.SetDetCallbackDispatcher(wake)
+	}
 	// GOMAXPROCS(1) is set in Start() rather than here to avoid reducing
 	// parallelism during Kernel construction and in unit tests that call
 	// SetDeterministic without starting the kernel.
@@ -2041,6 +2071,110 @@ const detPollInterval = 250 * time.Microsecond
 // contract and never changes a program's outcome; it exists only to surface a
 // likely missed async-wake source (a DetVisor bug) instead of hanging silently.
 const detStuckWarn = 60 * time.Second
+
+// detTimerCallbackDetSchedBase is the high-bit range used for synthetic IDs
+// assigned to det timer-callback dispatcher goroutines in the detsched
+// registry. Chosen to be distinct from:
+//   - Task TIDs: always in [1, PID_MAX_LIMIT] ≤ 4×10⁶ — far below 0x4000_0000.
+//   - TCP processor IDs: 0x8000_0000_0000_0000 + uint64(i+1).
+//
+// Using a different high base ensures no ID collision regardless of the number
+// of TCP processors or guest tasks.
+const detTimerCallbackDetSchedBase = uint64(0x4000_0000_0000_0000)
+
+// runDetTimerCallbackDispatcher is the deterministic timer-callback dispatcher
+// goroutine. It exists ONLY in deterministic mode (k.detSched != nil) and
+// replaces the uncontrolled `go func(){...}()` goroutines that detTcpipTimer's
+// NotifyTimer used to spawn.
+//
+// # Why this goroutine is needed
+//
+// detTcpipTimer.NotifyTimer is called synchronously from the detsched onQuiesce
+// callback — i.e. UNDER THE SCHEDULER LOCK — when AdvanceTo fires a synthetic
+// timer. The callback must call r.stopExpired (which takes detTcpipTimerMutex)
+// and r.fn() (which touches netstack/waiter state and signals task wake
+// channels). These cannot be called inline under the scheduler lock.
+//
+// The original fix was a bare `go func(){}()` goroutine. That goroutine runs at
+// a Go-runtime-determined moment, which introduces ±1 token-grant jitter into
+// the scheduler's digest between same-seed runs.
+//
+// This dispatcher is a registered detsched participant. It holds the run token
+// while executing callbacks, so every callback execution appears as exactly one
+// deterministic step in the grant stream. Same-seed runs therefore produce the
+// same digest regardless of host goroutine scheduling.
+//
+// # ID assignment
+//
+// The dispatcher registers with ID detTimerCallbackDetSchedBase+1
+// (0x4000_0000_0000_0001). This is in a distinct range from task TIDs
+// ([1, PID_MAX_LIMIT]) and TCP processor IDs (base 0x8000_0000_0000_0000).
+//
+// # Acquire / Park invariant (lock ordering)
+//
+//	Acquire is called BEFORE any netstack or waiter lock is taken.
+//	Park is called AFTER all netstack / waiter locks have been released.
+//
+// This matches the invariant documented in pkg/tcpip/transport/tcp/dispatcher.go
+// and in task_run.go. Violating it would cause a deadlock: if the dispatcher
+// held a netstack lock while blocked in Acquire, a task goroutine holding the
+// token and trying to acquire the same netstack lock would deadlock.
+//
+// Concretely:
+//   - Register + initial Acquire happen before the loop (no lock held).
+//   - Each callback is executed while the token is held; callbacks may take
+//     netstack/waiter locks internally.
+//   - After all queued callbacks are drained, the queue is empty. The
+//     dispatcher then Parks — releasing the token — and sleeps on detCBWake.
+//   - Park returns with the token already re-granted (before touching any lock).
+//   - Unregister is deferred (runs after the loop exits, token no longer held).
+func (k *Kernel) runDetTimerCallbackDispatcher() {
+	const id = detTimerCallbackDetSchedBase + 1
+
+	k.detSched.Register(id)
+	defer k.detSched.Unregister(id)
+	k.detSched.Acquire(id)
+
+	wake := k.detTimerDispWake
+	tk := k.timekeeper // non-nil: Start is only called after InitKernelArgs
+
+	for {
+		// Drain all pending callbacks while holding the run token.
+		// We swap the queue under the lock to avoid holding it across
+		// potentially-expensive callbacks.
+		tk.detCBMu.Lock()
+		pending := tk.detCBQueue
+		tk.detCBQueue = nil
+		tk.detCBMu.Unlock()
+
+		for _, cb := range pending {
+			cb()
+		}
+
+		// Check for shutdown before parking.
+		select {
+		case <-k.detTimerDispStop:
+			return
+		default:
+		}
+
+		// Queue is empty and we have not been told to stop. Park until more
+		// callbacks arrive. external=true: detCBWake is signalled by
+		// NotifyTimer, which runs from the scheduler's onQuiesce path — a
+		// non-task context. Over-counting external waiters is safe (the poller
+		// waits longer); under-counting risks a false deadlock declaration.
+		//
+		// INVARIANT: no netstack or waiter lock is held here — all callbacks
+		// from the previous drain are complete.
+		k.detSched.Park(id, []<-chan struct{}{(<-chan struct{})(wake)}, true)
+
+		// Drain the wake channel so the next Park starts clean.
+		select {
+		case <-wake:
+		default:
+		}
+	}
+}
 
 // runDetQuiescencePoller is the deterministic-mode background goroutine that
 // (a) functionally resumes tasks woken by non-task goroutines and (b) declares
@@ -2102,7 +2236,11 @@ func (k *Kernel) runDetQuiescencePoller() {
 		}
 		time.Sleep(detPollInterval)
 
-		idle, blockedExternal, blockedTotal := k.detSched.Quiescent()
+		// blockedExternal from this first Quiescent read is intentionally
+		// discarded: if we fall through to TryGrant, we re-read Quiescent
+		// afterwards to get a post-TryGrant consistent snapshot. Using _
+		// avoids an SA4006 "value never used" finding.
+		idle, _, blockedTotal := k.detSched.Quiescent()
 		if !idle || blockedTotal == 0 {
 			// A task is running (progress) or there is nothing blocked: nothing
 			// for the poller to do. Reset backstop bookkeeping. This is the
@@ -2131,6 +2269,7 @@ func (k *Kernel) runDetQuiescencePoller() {
 		// a NEW external waiter (or started running) between our first Quiescent
 		// read and TryGrant. Re-reading here keeps the decision sound — we never
 		// exit while any external waiter exists or a task is running.
+		var blockedExternal int
 		idle, blockedExternal, blockedTotal = k.detSched.Quiescent()
 		if !idle || blockedTotal == 0 {
 			stuckSince = time.Time{}
@@ -2505,12 +2644,23 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 // Precondition: This should only be called after the kernel is fully
 // initialized, e.g. after k.Start() has been called.
 func (k *Kernel) Release() {
-	// Stop the deterministic quiescence poller (if running) before tearing down
-	// kernel state it observes. Closing the channel is safe to do exactly once;
-	// Release is the single teardown path.
+	// Stop the deterministic quiescence poller and timer-callback dispatcher
+	// (if running) before tearing down kernel state they observe. Closing the
+	// channels is safe to do exactly once; Release is the single teardown path.
 	if k.detPollerStop != nil {
 		close(k.detPollerStop)
 		k.detPollerStop = nil
+	}
+	if k.detTimerDispStop != nil {
+		close(k.detTimerDispStop)
+		k.detTimerDispStop = nil
+		// Wake the dispatcher so it observes detTimerDispStop.
+		if k.detTimerDispWake != nil {
+			select {
+			case k.detTimerDispWake <- struct{}{}:
+			default:
+			}
+		}
 	}
 	ctx := k.SupervisorContext()
 	k.releaseCgroupMounts(ctx)

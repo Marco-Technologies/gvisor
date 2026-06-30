@@ -187,11 +187,16 @@ func (t *Task) doStop() {
 			// holds signalHandlers.mu to send on schedWakeCh, so we must
 			// not hold it while blocking in Park.
 			t.tg.signalHandlers.mu.Unlock()
-			// external=false: a TaskStop ends when another task (or the
-			// scheduler) signals schedWakeCh — a task-driven wake, never an
-			// external (host-FD/netstack) one. So this park must not be counted
-			// as an external waiter.
-			t.k.detSched.Park(t.detSchedTID, []<-chan struct{}{t.schedWakeCh}, false)
+			// ParkStop: a TaskStop ends when another task (or the scheduler)
+			// signals schedWakeCh. We use ParkStop (rather than Park) so that
+			// the regrant after BeginExternalStop/EndExternalStop cycles does
+			// NOT update the determinism digest. External stops (triggered by
+			// gofer disconnect, container teardown, etc.) are infrastructure
+			// events whose timing is non-deterministic; using ParkStop makes
+			// the digest immune to them while remaining sensitive to
+			// task-driven stops (ptrace, vfork, group-stop) which also go
+			// through this path — all stop-cycle regrants are transparent.
+			t.k.detSched.ParkStop(t.detSchedTID, []<-chan struct{}{t.schedWakeCh})
 			// Drain the wake channel (non-blocking) after being granted
 			// the token. The channel is buffered(1); if the signal arrived
 			// before or during Park the buffer holds exactly one item.

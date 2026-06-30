@@ -56,6 +56,24 @@ type Timekeeper struct {
 	// existing SetClocks-after-load requirement).
 	det *ktime.VirtualTimeline `state:"nosave"`
 
+	// detCBMu protects detCBQueue. It is a plain sync.Mutex (not the
+	// generated locking-checker variant) because it is taken from
+	// NotifyTimer, which runs under the scheduler lock — adding a
+	// locking-checker annotation here would require threading the checker
+	// through the ktime package.
+	detCBMu sync.Mutex `state:"nosave"`
+
+	// detCBQueue is the pending timer-callback queue drained by the det
+	// timer-callback dispatcher goroutine. Non-nil only in deterministic
+	// mode. Protected by detCBMu.
+	detCBQueue []func() `state:"nosave"`
+
+	// detCBWake is the buffered (size 1) wake channel for the det
+	// timer-callback dispatcher. A non-blocking send signals the dispatcher
+	// that at least one callback is queued. Non-nil only in deterministic
+	// mode; set by SetDetCallbackDispatcher before any timer fires.
+	detCBWake chan struct{} `state:"nosave"`
+
 	// realtimeClock is a ktime.Clock based on timekeeper's Realtime.
 	realtimeClock *timekeeperClock
 
@@ -255,6 +273,18 @@ func (t *Timekeeper) SetDeterministicTimeline(vt *ktime.VirtualTimeline, params 
 	}); err != nil {
 		log.Warningf("Timekeeper.SetDeterministicTimeline: unable to mark VDSO params not-ready: %v", err)
 	}
+}
+
+// SetDetCallbackDispatcher installs the channel pair used by the det
+// timer-callback dispatcher goroutine (see Kernel.runDetTimerCallbackDispatcher).
+// It must be called before any detTcpipTimer fires, i.e. from
+// Kernel.SetDeterministic after the VirtualTimeline is installed.
+//
+// wake must be a buffered channel of size 1. cbMu is not exposed externally;
+// the dispatcher reads the queue under the same lock and swaps it to avoid
+// holding the lock across callbacks.
+func (t *Timekeeper) SetDetCallbackDispatcher(wake chan struct{}) {
+	t.detCBWake = wake
 }
 
 // startUpdater starts an update goroutine that keeps the clocks updated.
@@ -488,6 +518,10 @@ func (t *Timekeeper) AfterFunc(d time.Duration, f func()) tcpip.Timer {
 			detClock: t.det.Monotonic(),
 			monoNow:  t.monotonicClock,
 			fn:       f,
+			// tkRef provides access to the Timekeeper's callback queue/wake so
+			// that NotifyTimer can enqueue deterministically instead of spawning
+			// an uncontrolled goroutine.
+			tkRef: t,
 		}
 		timer.Reset(d)
 		return timer
@@ -592,6 +626,11 @@ var _ tcpip.Timer = (*detTcpipTimer)(nil)
 //
 // Like timekeeperTcpipTimer, Stop/Reset after expiry is handled via a goroutine
 // (Listener.NotifyTimer cannot call Timer methods due to lock ordering).
+//
+// In deterministic mode, NotifyTimer does NOT spawn an uncontrolled goroutine.
+// Instead it enqueues the expiry closure onto tkRef's callback queue and
+// signals tkRef.detCBWake (non-blocking), so the det timer-callback dispatcher
+// goroutine — a detsched participant — runs the callback deterministically.
 type detTcpipTimer struct {
 	// detClock is det.Monotonic(); used in Reset to create new timers.
 	// immutable after construction.
@@ -607,6 +646,13 @@ type detTcpipTimer struct {
 	// immutable after construction.
 	fn func()
 
+	// tkRef is the Timekeeper that owns this timer. Used by NotifyTimer to
+	// enqueue the expiry closure onto the det callback dispatcher queue.
+	// Nil iff det mode is not active (i.e. t.det == nil); in that case
+	// NotifyTimer falls back to the uncontrolled-goroutine path.
+	// immutable after construction.
+	tkRef *Timekeeper
+
 	// mu protects t and resets.
 	mu detTcpipTimerMutex
 
@@ -615,7 +661,10 @@ type detTcpipTimer struct {
 	t ktime.Timer
 
 	// resets counts Reset calls; used to discard stale expiry notifications.
-	// +checklocks:mu
+	// resets is written with both mu and the SyntheticTimer's clock.mu held
+	// (via incResets, called from Reset→SyntheticTimer.Set). It may be read
+	// with either lock held. This matches the identical pattern in
+	// timekeeperTcpipTimer; no +checklocks annotation is applied here.
 	resets int
 }
 
@@ -666,10 +715,47 @@ func (r *detTcpipTimer) incResets() {
 }
 
 // NotifyTimer implements ktime.Listener.NotifyTimer.
+//
+// NotifyTimer is called synchronously from SyntheticClock.setTimeLocked, which
+// is itself called from VirtualTimeline.AdvanceTo, which is called from the
+// scheduler's onQuiesce callback — i.e. UNDER THE DETSCHED SCHEDULER LOCK.
+// Therefore NotifyTimer MUST NOT call any detsched method (no Acquire/Park).
+//
+// In deterministic mode (r.tkRef != nil): enqueue the expiry closure onto the
+// Timekeeper's callback queue and signal the det timer-callback dispatcher
+// goroutine via a non-blocking channel send. The dispatcher is a registered
+// detsched participant that holds the run token before executing callbacks,
+// preserving the Acquire-before-netstack-lock invariant and making timer
+// callbacks part of the deterministic grant stream.
+//
+// In non-deterministic mode (r.tkRef == nil): keep the original uncontrolled
+// goroutine pattern byte-for-byte unchanged.
 func (r *detTcpipTimer) NotifyTimer(exp uint64) {
-	// Same goroutine pattern as timekeeperTcpipTimer: cannot call Timer
-	// methods from within NotifyTimer due to lock ordering.
+	// Cannot call Timer methods from within NotifyTimer due to lock ordering;
+	// the closure captures thisReset to handle that in stopExpired.
 	thisReset := r.resets
+
+	if r.tkRef != nil {
+		// Deterministic mode: enqueue onto the dispatcher's queue and signal
+		// the wake channel non-blockingly. This path runs under the scheduler
+		// lock — it MUST NOT call any detsched method or block.
+		cb := func() {
+			r.stopExpired(thisReset)
+			r.fn()
+		}
+		r.tkRef.detCBMu.Lock()
+		r.tkRef.detCBQueue = append(r.tkRef.detCBQueue, cb)
+		r.tkRef.detCBMu.Unlock()
+		// Non-blocking send: if the channel is already full the dispatcher
+		// already knows it has work to do.
+		select {
+		case r.tkRef.detCBWake <- struct{}{}:
+		default:
+		}
+		return
+	}
+
+	// Non-deterministic mode: original uncontrolled-goroutine path, unchanged.
 	go func() {
 		r.stopExpired(thisReset)
 		r.fn()

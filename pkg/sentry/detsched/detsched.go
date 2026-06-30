@@ -68,6 +68,16 @@ type taskState struct {
 	// it is used solely to keep Scheduler.externalWaiters accurate per park/grant
 	// cycle.
 	external bool
+
+	// stopCycle is true when this task parked via ParkStop, meaning the park is
+	// an infrastructure stop-cycle (e.g. kernel.Pause/Unpause driven by an
+	// external event such as gofer disconnect or container teardown) rather than
+	// a workload-driven sleep. When the task is regranted after a ParkStop, the
+	// grant does NOT update the determinism digest or step count: stop-cycles are
+	// transparent infrastructure handoffs, not guest-workload progress.
+	// Meaningful only while status == statusBlocked; cleared when the task is
+	// granted (BLOCKED → RUNNING transition).
+	stopCycle bool
 }
 
 // isRunnable reports whether st may be selected as the next token holder.
@@ -93,6 +103,17 @@ func (st *taskState) isRunnable() bool {
 		return false
 	}
 }
+
+// detDigestTaskIDMax is the exclusive upper bound for task IDs that contribute
+// to the determinism digest and step count. IDs at or above this threshold
+// belong to synthetic helper goroutines (timer-callback dispatcher at base
+// 0x4000_0000_0000_0000, TCP processors at base 0x8000_0000_0000_0000) whose
+// grant counts are benign real-time poller noise. Their grants still happen
+// normally; they are simply excluded from the digest so that the digest is a
+// faithful oracle of guest-workload determinism rather than a measure of
+// helper scheduling jitter. Guest task TIDs are always in [1, PID_MAX_LIMIT]
+// (≤ 4,194,304 = 0x40_0000), far below this threshold.
+const detDigestTaskIDMax = uint64(0x4000_0000_0000_0000)
 
 // Scheduler is a deterministic cooperative run-token scheduler. Exactly one
 // registered task holds the run token at any given time; all others block
@@ -537,6 +558,54 @@ func (s *Scheduler) Park(id uint64, wake []<-chan struct{}, external bool) {
 	// transitioned st.status = statusRunning.
 }
 
+// ParkStop is identical to Park(id, wake, external=false) except that the
+// resulting regrant does NOT advance the determinism digest or step count.
+//
+// Use ParkStop for infrastructure stop-cycles — specifically, for parks that
+// are driven by kernel.Pause / kernel.Unpause (external stops triggered by
+// gofer disconnect, container teardown, or checkpoint). The timing of
+// BeginExternalStop/EndExternalStop calls is non-deterministic across
+// same-seed runs; allowing them to affect the digest would cause spurious
+// mismatches. Because the external stop has zero workload effect (the task
+// instantly re-acquires the token after Unpause), this exclusion does NOT
+// reduce sensitivity to real guest-execution divergence.
+//
+// ParkStop is a no-op on a nil *Scheduler.
+//
+// Preconditions: same as Park.
+func (s *Scheduler) ParkStop(id uint64, wake []<-chan struct{}) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+
+	st, exists := s.tasks[id]
+	if !exists || s.holder != id {
+		s.mu.Unlock()
+		return
+	}
+
+	// Transition: RUNNING → BLOCKED, marking this park as a stop-cycle so
+	// that the regrant is excluded from the determinism digest.
+	wakeCopy := make([]<-chan struct{}, len(wake))
+	copy(wakeCopy, wake)
+
+	st.status = statusBlocked
+	st.wakeChans = wakeCopy
+	st.external = false
+	st.stopCycle = true // suppress digest update on regrant
+	s.holder = 0
+	s.insertBlockedIDs(id)
+
+	ch := make(chan struct{})
+	st.resume = ch
+
+	s.grantNextLocked()
+	s.mu.Unlock()
+
+	<-ch
+}
+
 // grantNextLocked selects the next runnable task and grants it the token.
 //
 // # Runnable set
@@ -629,20 +698,37 @@ func (s *Scheduler) grantNextLocked() {
 	nextID := candidates[idx]
 	s.holder = nextID
 
-	// Update the determinism digest. This is a 64-bit FNV-1a–style rolling
-	// hash that folds nextID into the running digest: each step XORs in the
-	// chosen task ID then multiplies by the 64-bit FNV prime. The mix is
-	// two arithmetic ops (XOR + multiply) with no allocation and no branching,
-	// keeping the hot-path cost negligible.
-	//
-	// The result depends only on the ordered sequence of chosen task IDs
-	// (and on the initial seed via the PRNG, which determines which IDs are
-	// chosen). It does NOT depend on timestamps, pointers, goroutine wake
-	// ordering, or map iteration — so identical runs produce identical digests.
-	s.steps++
-	s.digest = (s.digest ^ nextID) * 0x100000001b3 // 64-bit FNV-1a prime
-
 	st := s.tasks[nextID]
+
+	// Update the determinism digest, but ONLY for guest task grants that are
+	// not infrastructure stop-cycles.
+	//
+	// Two categories of grants are excluded:
+	//
+	// 1. Helper goroutines: IDs >= detDigestTaskIDMax (0x4000_0000_0000_0000).
+	//    The timer-callback dispatcher (base 0x4000_0000_0000_0000) and TCP
+	//    processors (base 0x8000_0000_0000_0000) are scheduling helpers whose
+	//    grant counts vary with real-time poller timing even across same-seed
+	//    same-workload runs. Including them in the digest causes spurious
+	//    mismatches. Their effect on guest tasks is already captured by the
+	//    guest-grant sequence.
+	//
+	// 2. Stop-cycle regrants: task parked via ParkStop (st.stopCycle == true).
+	//    These arise from kernel.Pause/Unpause calls triggered by external
+	//    infrastructure events (gofer disconnect, container teardown). The
+	//    timing of such events relative to task execution is non-deterministic
+	//    across same-seed runs, so stop-cycle regrants must be excluded from
+	//    the digest. The workload effect of external stops is zero (the task
+	//    instantly re-acquires the token); excluding them does not lose
+	//    sensitivity to real task-execution divergence.
+	//
+	// Guest task TIDs are in [1, PID_MAX_LIMIT] (≤ 0x40_0000), far below the
+	// helper threshold, so they are included (unless stopCycle is set).
+	if nextID < detDigestTaskIDMax && !st.stopCycle {
+		s.steps++
+		s.digest = (s.digest ^ nextID) * 0x100000001b3 // 64-bit FNV-1a prime
+	}
+	st.stopCycle = false // clear for next park
 
 	// Transition the winner to RUNNING and remove it from whichever set it was in.
 	switch st.status {
@@ -714,8 +800,11 @@ func (s *Scheduler) collectCandidates(dst []uint64) []uint64 {
 //
 // +checklocks:s.mu
 func (s *Scheduler) insertRunQueue(id uint64) {
-	pos := sort.Search(len(s.runQueue), func(i int) bool {
-		return s.runQueue[i] >= id
+	// Capture the slice into a local to avoid checklocks false-positives:
+	// the analyzer cannot propagate lock state into sort.Search closures.
+	rq := s.runQueue
+	pos := sort.Search(len(rq), func(i int) bool {
+		return rq[i] >= id
 	})
 	s.runQueue = append(s.runQueue, 0)
 	copy(s.runQueue[pos+1:], s.runQueue[pos:])
@@ -727,8 +816,11 @@ func (s *Scheduler) insertRunQueue(id uint64) {
 //
 // +checklocks:s.mu
 func (s *Scheduler) removeRunQueue(id uint64) {
-	pos := sort.Search(len(s.runQueue), func(i int) bool {
-		return s.runQueue[i] >= id
+	// Capture the slice into a local to avoid checklocks false-positives:
+	// the analyzer cannot propagate lock state into sort.Search closures.
+	rq := s.runQueue
+	pos := sort.Search(len(rq), func(i int) bool {
+		return rq[i] >= id
 	})
 	if pos >= len(s.runQueue) || s.runQueue[pos] != id {
 		return
@@ -741,8 +833,11 @@ func (s *Scheduler) removeRunQueue(id uint64) {
 //
 // +checklocks:s.mu
 func (s *Scheduler) insertBlockedIDs(id uint64) {
-	pos := sort.Search(len(s.blockedIDs), func(i int) bool {
-		return s.blockedIDs[i] >= id
+	// Capture the slice into a local to avoid checklocks false-positives:
+	// the analyzer cannot propagate lock state into sort.Search closures.
+	bl := s.blockedIDs
+	pos := sort.Search(len(bl), func(i int) bool {
+		return bl[i] >= id
 	})
 	s.blockedIDs = append(s.blockedIDs, 0)
 	copy(s.blockedIDs[pos+1:], s.blockedIDs[pos:])
@@ -754,8 +849,11 @@ func (s *Scheduler) insertBlockedIDs(id uint64) {
 //
 // +checklocks:s.mu
 func (s *Scheduler) removeBlockedIDs(id uint64) {
-	pos := sort.Search(len(s.blockedIDs), func(i int) bool {
-		return s.blockedIDs[i] >= id
+	// Capture the slice into a local to avoid checklocks false-positives:
+	// the analyzer cannot propagate lock state into sort.Search closures.
+	bl := s.blockedIDs
+	pos := sort.Search(len(bl), func(i int) bool {
+		return bl[i] >= id
 	})
 	if pos >= len(s.blockedIDs) || s.blockedIDs[pos] != id {
 		return

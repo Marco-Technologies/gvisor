@@ -338,6 +338,12 @@ type Loader struct {
 	// fsSaveCheckpointGofer is true if fsSaveFDs contains only one FD, which
 	// is a socket connected to a checkpoint gofer.
 	fsSaveCheckpointGofer bool
+
+	// detDigestOnce guards emitDetDigest so the DetVisor determinism digest is
+	// logged exactly once per sandbox lifetime, regardless of whether the root
+	// container exits cleanly (WaitExit) or the sandbox is torn down while a
+	// never-exiting root service is still running (Destroy). See emitDetDigest.
+	detDigestOnce sync.Once
 }
 
 // execID uniquely identifies a sentry process that is executed in a container.
@@ -725,8 +731,30 @@ func New(args Args) (*Loader, error) {
 	if creds == nil {
 		return nil, fmt.Errorf("getting root credentials")
 	}
-	// Create root network namespace/stack.
-	netns, err := newRootNetworkNamespace(args.Conf, tk, creds.UserNamespace, l.k)
+	// DetVisor Phase 3c: create the cooperative scheduler BEFORE the network
+	// stack so that TCP processor goroutines can register with it at startup.
+	// SetDeterministic is safe to call before k.Init: it only sets k.detSched
+	// and k.deterministic; k.timekeeper (needed by onQuiesce) is accessed
+	// lazily inside the closure and will be set by k.Init before any actual
+	// scheduler quiescence can occur. The idempotent guard in SetDeterministic
+	// means the later call (after k.Init) is a no-op.
+	if args.Conf.Deterministic {
+		l.k.SetDeterministic(args.Conf.DetSeed)
+	}
+
+	// Create root network namespace/stack. In deterministic mode, pass
+	// l.k.DetSched() so the TCP dispatcher registers processor goroutines
+	// as cooperative scheduler participants from the moment they start.
+	// We must avoid the nil-interface gotcha: assigning a nil *detsched.Scheduler
+	// to a stack.TCPDetScheduler interface variable creates a non-nil interface
+	// with a nil pointer, which would fool the nil checks in dispatcher.go. The
+	// explicit conditional ensures newRootNetworkNamespace receives a true nil
+	// interface value in non-deterministic mode.
+	var tcpDetSched stack.TCPDetScheduler
+	if ds := l.k.DetSched(); ds != nil {
+		tcpDetSched = ds
+	}
+	netns, err := newRootNetworkNamespace(args.Conf, tk, creds.UserNamespace, l.k, tcpDetSched)
 	if err != nil {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
@@ -799,17 +827,15 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("registering filesystems: %w", err)
 	}
 
-	// DetVisor Phase 2c: set the Kernel.deterministic flag so that blocking
-	// helpers (BlockWithTimeout, BlockWithDeadline, etc.) and interval timer
-	// creation sites route through the virtual SyntheticClock path rather than
-	// the reusable SampledTimer fast path.
-	//
-	// This must be called after k.Init (which constructs the Kernel) and
-	// before any task goroutine starts.  SetDeterministicTimeline was called
-	// earlier on the Timekeeper (before Init), so by the time SetDeterministic
-	// is called here the virtual timeline is already in place.
+	// DetVisor Phase 2c / Phase 3c: SetDeterministic was called before
+	// newRootNetworkNamespace so that TCP processor goroutines could register
+	// with the cooperative scheduler at stack-creation time. The call here is
+	// idempotent (guarded by k.deterministic.Load inside SetDeterministic) and
+	// serves as the canonical "all deterministic plumbing in place" checkpoint:
+	// by this point k.Init has set k.timekeeper, so onQuiesce can now advance
+	// the virtual clock when the scheduler quiesces.
 	if args.Conf.Deterministic {
-		l.k.SetDeterministic(args.Conf.DetSeed)
+		l.k.SetDeterministic(args.Conf.DetSeed) // no-op: already called above
 		log.Infof("DetVisor: Kernel deterministic flag set; cooperative scheduler and virtual clock active (seed=0x%x)", args.Conf.DetSeed)
 	}
 
@@ -939,6 +965,14 @@ func createProcessArgs(id string, spec *specs.Spec, conf *config.Config, creds *
 // been closed. For that reason, this should NOT be called in a defer, because
 // a panic in a control server rpc would then hang forever.
 func (l *Loader) Destroy() {
+	// DetVisor: emit the determinism digest before any teardown begins, in case
+	// the sandbox is being destroyed while a never-exiting root service (e.g. a
+	// database) is still running and WaitExit never reached its emit point. The
+	// sync.Once in emitDetDigest makes this a no-op if WaitExit already logged
+	// the digest, so the normal clean-exit path is unaffected. This must run
+	// before l.k.Release() below, which tears down the scheduler.
+	l.emitDetDigest()
+
 	if l.stopSignalForwarding != nil {
 		l.stopSignalForwarding()
 	}
@@ -1753,24 +1787,40 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 
 	// DetVisor Phase 5: emit the determinism digest once, after all tasks have
 	// exited and the grant stream is complete, but before Destroy() tears down
-	// the scheduler. This is the ideal point because:
-	//   - k.WaitExited() guarantees no more task goroutines are running, so
-	//     no further grantNextLocked calls can happen — the digest is final.
-	//   - The log line is emitted exactly once per sandbox lifetime, in the
-	//     normal exit path AND in any error path (boot.go calls WaitExit before
-	//     Destroy in every branch).
-	//   - It is strictly gated on k.Deterministic() so the non-det path is
-	//     completely unchanged (the nil DetSched() call returns (0,0) and is
-	//     never reached here anyway).
-	if l.k.Deterministic() {
-		digest, steps := l.k.DetSched().DecisionDigest()
-		log.Infof("DetVisor: determinism digest=0x%016x steps=%d", digest, steps)
-	}
+	// the scheduler. k.WaitExited() guarantees no more task goroutines are
+	// running, so no further grantNextLocked calls can happen — the digest is
+	// final here. The emitDetDigest sync.Once ensures it is logged exactly once
+	// even if Destroy() also reaches the emit point (e.g. when the root service
+	// never exits and the sandbox is force-torn-down instead).
+	l.emitDetDigest()
 
 	return l.k.GlobalInit().ExitStatus()
 }
 
-func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider) (*inet.Namespace, error) {
+// emitDetDigest logs the DetVisor determinism digest exactly once per sandbox
+// lifetime. It is called from both WaitExit (clean root-container exit) and
+// Destroy (sandbox teardown while a never-exiting root service is still
+// running, e.g. a database under detvisor-compose verify --abort-on-exit). The
+// sync.Once guarantees a single emission no matter which path runs first or
+// whether both run.
+//
+// It is strictly gated on k.Deterministic() so the non-deterministic path is
+// completely unchanged (the nil DetSched() call would return (0,0) and is never
+// reached). The digest read here is final: by the time either caller reaches
+// this point the grant stream is no longer advancing for the purpose of the
+// reported run (WaitExit is post-WaitExited; Destroy is during teardown after
+// the workload has been signalled to stop).
+func (l *Loader) emitDetDigest() {
+	if !l.k.Deterministic() {
+		return
+	}
+	l.detDigestOnce.Do(func() {
+		digest, steps := l.k.DetSched().DecisionDigest()
+		log.Infof("DetVisor: determinism digest=0x%016x steps=%d", digest, steps)
+	})
+}
+
+func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider, detSched stack.TCPDetScheduler) (*inet.Namespace, error) {
 	// Create an empty network stack because the network namespace may be empty at
 	// this point. Netns is configured before Run() is called. Netstack is
 	// configured using a control uRPC message. Host network is configured inside
@@ -1809,6 +1859,14 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 			// when DetSeed == 0.
 			const netstackDomain = uint64(0xcbf29ce484222325)
 			creator.secureRNG = rand.NewDetReaderForNetstack(conf.DetSeed ^ netstackDomain)
+			// DetVisor Phase 3c: register TCP processor goroutines with the
+			// deterministic cooperative scheduler so that the moment they fill
+			// a blocked task's wake-channel is a deterministic logical point
+			// (when the scheduler grants them the token) rather than a
+			// real-time race. detSched was created by SetDeterministic
+			// (called before newRootNetworkNamespace) and satisfies
+			// stack.TCPDetScheduler. Nil in non-deterministic mode.
+			creator.detSched = detSched
 		}
 		s, err := creator.newEmptySandboxNetworkStack()
 		if err != nil {
@@ -1856,6 +1914,12 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		AllowLiveTCPMigration:    c.allowLiveTCPMigration,
 		DefaultIPTables:          netfilter.DefaultLinuxTables,
 		SecureRNG:                c.secureRNG, // nil → default crypto/rand
+		// TCPDetScheduler is non-nil only when deterministic mode is active.
+		// It serialises TCP processor goroutines through the cooperative run-token
+		// scheduler so that TCP loopback delivery is a deterministic logical event.
+		// When nil (non-deterministic mode) the TCP code path is byte-for-byte
+		// unchanged.
+		TCPDetScheduler:          c.detSched,
 	}), c.uid.UniqueID())
 
 	if nftables.IsNFTablesEnabled() {
@@ -1906,6 +1970,10 @@ type sandboxNetstackCreator struct {
 	// restore the stack will fall back to the crypto/rand default (which is
 	// correct — restored sessions are not subject to determinism invariants).
 	secureRNG io.Reader `state:"nosave"`
+	// detSched is the deterministic cooperative scheduler used to serialise
+	// TCP processor goroutines. Nil in non-deterministic mode. Marked nosave
+	// because the scheduler is not serialised across checkpoint/restore.
+	detSched stack.TCPDetScheduler `state:"nosave"`
 }
 
 // CreateStack implements kernel.NetworkStackCreator.CreateStack.
