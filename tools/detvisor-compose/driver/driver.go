@@ -37,6 +37,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 // Config holds runsc invocation parameters.
@@ -127,6 +128,74 @@ func (c *Config) Start(containerID string) error {
 // capture). The binary path is available via c.RunscPath.
 func (c *Config) StartArgs(containerID string) []string {
 	return append(c.globalFlags(), "start", containerID)
+}
+
+// StartStreaming runs `runsc start <containerID>` and streams the container's
+// stdout and stderr LINE-BY-LINE to os.Stdout / os.Stderr as they arrive, each
+// line prefixed with "[<serviceName>/stdout] " or "[<serviceName>/stderr] ".
+// Output is NOT buffered until exit, so the operator sees the workload's lines
+// (e.g. BEFORE=/AFTER= time-warp lines, or a connect failure) live.
+//
+// If captureStdout is true, every stdout line is ALSO accumulated and returned
+// as a single string (newline-terminated per line) so callers can parse it
+// after the container exits. When false, the returned string is empty.
+//
+// StartStreaming blocks until the container exits and returns the process exit
+// error (nil on success, *exec.ExitError on a non-zero exit).
+func (c *Config) StartStreaming(serviceName, containerID string, captureStdout bool) (string, error) {
+	args := append(c.globalFlags(), "start", containerID)
+	cmd := exec.Command(c.RunscPath, args...)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("stdout pipe for %q: %w", serviceName, err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return "", fmt.Errorf("stderr pipe for %q: %w", serviceName, err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("starting runsc for %q: %w", serviceName, err)
+	}
+
+	// Stream both pipes concurrently. stdout is optionally captured.
+	var capture bytes.Buffer
+	var streamWG sync.WaitGroup
+	streamWG.Add(2)
+	go func() {
+		defer streamWG.Done()
+		var capW io.Writer
+		if captureStdout {
+			capW = &capture
+		}
+		streamLines(stdout, os.Stdout, fmt.Sprintf("[%s/stdout] ", serviceName), capW)
+	}()
+	go func() {
+		defer streamWG.Done()
+		streamLines(stderr, os.Stderr, fmt.Sprintf("[%s/stderr] ", serviceName), nil)
+	}()
+	streamWG.Wait()
+
+	waitErr := cmd.Wait()
+	return capture.String(), waitErr
+}
+
+// streamLines reads r line-by-line and writes each line to w prefixed with
+// prefix (followed by a newline). If capture is non-nil, the raw line (with a
+// trailing newline, without the prefix) is also written to it. Reading happens
+// incrementally so output is flushed as it arrives, never buffered until EOF.
+func streamLines(r io.Reader, w io.Writer, prefix string, capture io.Writer) {
+	scanner := bufio.NewScanner(r)
+	// Allow long lines (default cap is 64KiB; raise to 1MiB for safety).
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		fmt.Fprintf(w, "%s%s\n", prefix, line)
+		if capture != nil {
+			fmt.Fprintf(capture, "%s\n", line)
+		}
+	}
 }
 
 // Delete force-deletes a container. It is safe to call even if the container

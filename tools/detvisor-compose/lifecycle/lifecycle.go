@@ -24,7 +24,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 
 	"gvisor.dev/gvisor/tools/detvisor-compose/bundle"
@@ -54,6 +53,16 @@ type UpOptions struct {
 	// rootless runsc supports neither the multi-container create/start protocol
 	// nor --network=sandbox.
 	Privileged bool
+
+	// AbortOnExit, when true, makes Up return as soon as ANY single service
+	// container exits (like docker-compose --abort-on-container-exit). All
+	// remaining containers are then force-deleted (via the deferred teardown)
+	// and Up returns the first-exiting container's status. This is essential for
+	// a server+client compose where the server (e.g. a database) runs forever in
+	// the foreground: without it, Up would block until every service exits and
+	// hang on the never-exiting server. When false (the default), Up waits for
+	// ALL services to exit.
+	AbortOnExit bool
 }
 
 // DownOptions controls the `down` command.
@@ -191,18 +200,30 @@ func Up(opts UpOptions) error {
 	// starting subcontainers because in the multi-container model the root
 	// typically runs a long-lived process (e.g. a database server). Each service
 	// runs concurrently inside the shared kernel.
-	var wg sync.WaitGroup
-	startErrors := make(chan error, len(ordered))
+	//
+	// serviceExit reports a single service's completion: the service name and the
+	// error returned by `runsc start` (nil on a clean exit-0, non-nil on a
+	// non-zero exit or a start failure).
+	type serviceExit struct {
+		name string
+		err  error
+	}
+	// Buffered to len(ordered) so a goroutine never blocks sending its result
+	// even if we have already returned (abort-on-exit case).
+	exits := make(chan serviceExit, len(ordered))
 
 	startService := func(name string) {
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
 			fmt.Printf("[detvisor-compose] starting service %q\n", name)
-			if err := drvCfg.Start(name); err != nil {
-				fmt.Fprintf(os.Stderr, "[detvisor-compose] service %q start error: %v\n", name, err)
-				startErrors <- fmt.Errorf("service %q: %w", name, err)
+			// StartStreaming forwards the container's stdout/stderr live,
+			// prefixed with "[<name>/stdout] " / "[<name>/stderr] ". We do not
+			// capture here (the operator-facing `up` only needs the live stream);
+			// the verify path captures separately.
+			_, err := drvCfg.StartStreaming(name, name, false)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[detvisor-compose] service %q exited with error: %v\n", name, err)
 			}
+			exits <- serviceExit{name: name, err: err}
 		}()
 	}
 
@@ -219,15 +240,26 @@ func Up(opts UpOptions) error {
 		startService(svc.Name)
 	}
 
-	// Wait for all start goroutines (they return once the container exits or
-	// fails to start).
-	wg.Wait()
-	close(startErrors)
+	if opts.AbortOnExit {
+		// Abort-on-exit: return as soon as the FIRST service exits. The deferred
+		// teardown force-deletes all remaining (still-running) containers, which
+		// stops a never-exiting server (e.g. the db). We return the first-exiting
+		// service's status so the caller's exit code reflects the "job" result.
+		first := <-exits
+		if first.err != nil {
+			return fmt.Errorf("service %q exited with error (aborting remaining services): %w", first.name, first.err)
+		}
+		fmt.Printf("[detvisor-compose] service %q exited; aborting remaining services\n", first.name)
+		return nil
+	}
 
-	// Collect and report start errors.
+	// Default: wait for ALL services to exit.
 	var errs []string
-	for e := range startErrors {
-		errs = append(errs, e.Error())
+	for range ordered {
+		e := <-exits
+		if e.err != nil {
+			errs = append(errs, fmt.Sprintf("service %q: %v", e.name, e.err))
+		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("one or more services failed: %s", strings.Join(errs, "; "))

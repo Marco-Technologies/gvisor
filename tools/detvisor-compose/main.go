@@ -36,15 +36,18 @@ import (
 const usageText = `detvisor-compose — multi-container deterministic gVisor orchestrator
 
 Usage:
-  detvisor-compose up     -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR] [--privileged]
+  detvisor-compose up     -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR] [--privileged] [--abort-on-exit]
   detvisor-compose down   -f <spec.json> --workdir DIR [--runsc PATH]
   detvisor-compose verify -f <spec.json> [--runs N] [--seed S] [--runsc PATH] [--privileged]
 
 Commands:
   up      Build OCI bundles from Docker images and launch all services in a
-          single shared deterministic gVisor sandbox. Blocks until all services
-          exit or until SIGINT/SIGTERM is received. Multi-container or networked
-          specs require --privileged (root) runsc (see --privileged).
+          single shared deterministic gVisor sandbox. Each service's stdout and
+          stderr are streamed live, line-by-line, prefixed with the service
+          name. Blocks until all services exit (or, with --abort-on-exit, until
+          the FIRST service exits) or until SIGINT/SIGTERM is received.
+          Multi-container or networked specs require --privileged (root) runsc
+          (see --privileged).
 
   down    Force-delete all containers and remove the work directory. Requires
           the same --workdir used during 'up'.
@@ -69,6 +72,15 @@ Flags (up and verify):
                   shared in-sandbox netstack. Must be run as root. Without it,
                   only single-service specs are supported (rootless,
                   --network=none).
+
+Flags (up only):
+  --abort-on-exit Return as soon as ANY service container exits, then
+                  force-delete all remaining containers (like docker-compose
+                  --abort-on-container-exit). The exit status reflects the
+                  first-exiting service. Use this for a server+client spec
+                  where the server runs forever in the foreground (e.g. a
+                  database): the run terminates when the client job finishes
+                  instead of hanging on the never-exiting server.
 
 Flags (verify only):
   --runs          Number of runs to execute and compare. Default: 2.
@@ -104,6 +116,7 @@ func runUp(args []string) {
 	runscPath := fs.String("runsc", lifecycle.DefaultRunscPath(), "path to runsc binary")
 	workDir := fs.String("workdir", "", "work directory (default: temp dir)")
 	privileged := fs.Bool("privileged", false, "use privileged (non-rootless) runsc with --network=sandbox (required for multi-container/networked specs; must be root)")
+	abortOnExit := fs.Bool("abort-on-exit", false, "return as soon as ANY service exits, then tear down the rest (like docker-compose --abort-on-container-exit); useful for server+client specs where the server never exits")
 
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintf(os.Stderr, "up: %v\n", err)
@@ -116,11 +129,12 @@ func runUp(args []string) {
 	}
 
 	opts := lifecycle.UpOptions{
-		SpecPath:   *specFile,
-		WorkDir:    *workDir,
-		RunscPath:  *runscPath,
-		Seed:       *seed,
-		Privileged: *privileged,
+		SpecPath:    *specFile,
+		WorkDir:     *workDir,
+		RunscPath:   *runscPath,
+		Seed:        *seed,
+		Privileged:  *privileged,
+		AbortOnExit: *abortOnExit,
 	}
 	if err := lifecycle.Up(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "up: %v\n", err)

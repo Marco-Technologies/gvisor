@@ -118,10 +118,17 @@ run_once() {
 
   local t0 t1
   t0="$(now_s)"
-  # up blocks until all services exit. The client exits after DEMO-DONE; the db
-  # is the long-running root and is torn down when up returns.
+  # --abort-on-exit makes `up` return as soon as the FIRST service exits and
+  # tear down the rest. The client is the "job": it exits after DEMO-DONE, which
+  # triggers teardown of the never-exiting db (root). Without it, `up` would hang
+  # forever waiting on the foreground postgres server.
+  #
+  # `up` streams each service's stdout/stderr live, line-by-line, prefixed with
+  # e.g. "[client/stdout] ". We tee that combined stream to ${full_log} so we can
+  # parse the client's payload afterwards without blocking on the stream.
   "${COMPOSE_BIN}" up \
     --privileged \
+    --abort-on-exit \
     --runsc "${RUNSC_BIN}" \
     --seed "${SEED}" \
     --workdir "${workdir}" \

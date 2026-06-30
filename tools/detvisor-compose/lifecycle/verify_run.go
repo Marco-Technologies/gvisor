@@ -15,10 +15,8 @@
 package lifecycle
 
 import (
-	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 
@@ -226,17 +224,14 @@ func runOnce(runIdx int, ordered []spec.Service, seed uint64, runscPath string, 
 	}, nil
 }
 
-// startAndCapture runs `runsc start <containerID>` with stdout captured and
-// returned as a string. stderr is still forwarded to the process stderr so
-// runsc errors are visible to the operator.
+// startAndCapture runs `runsc start <containerID>`, streaming its stdout/stderr
+// live (prefixed) to the operator while ALSO capturing stdout, which it returns
+// as a string for the determinism comparison. stderr is forwarded so runsc
+// errors are visible.
 func startAndCapture(cfg *driver.Config, containerID string) (string, error) {
-	args := cfg.StartArgs(containerID)
-	var stdout bytes.Buffer
-	cmd := exec.Command(cfg.RunscPath, args...)
-	cmd.Stdout = &stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	out, err := cfg.StartStreaming(containerID, containerID, true /* captureStdout */)
+	if err != nil {
 		return "", fmt.Errorf("runsc start %q: %w", containerID, err)
 	}
-	return stdout.String(), nil
+	return out, nil
 }
