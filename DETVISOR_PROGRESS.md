@@ -276,3 +276,24 @@ identical scheduler digest (0x35db1decd466f23e, steps=1237) across runs. This ex
 netstack determinism that the two-CONTAINER e2e test (examples/net-echo.json, privileged-only) would,
 proving TCP-over-netstack reproducibility is achievable here even though multi-container create/start
 and `--network=sandbox` require privileged runsc.
+
+### Sound structural deadlock detection (replaces instant/timed deadlock) — DONE + committed
+The idiomatic determinism test surfaced a real soundness bug: declaring a terminal deadlock on
+"no runnable task + no pending virtual timer" is unsound, because a parked task may await a wake
+from a NON-task goroutine (host-FD readiness via fdnotifier, netstack). A real-time grace period
+would also be unsound (the complete-vs-deadlock OUTCOME would depend on wall-clock/host load, not
+the seed). FIX (commit 59f7e04): deadlock is a STRUCTURAL decision — declared only when idle AND no
+pending virtual timer AND externalWaiters==0. The scheduler counts tasks parked on externally-
+notified waitables (host FD / netstack, marked via an ExternallyNotified() predicate threaded
+through Park). A quiescence poller re-grants when an async wake lands (functional resume only — does
+NOT affect the deadlock outcome or the PRNG grant order). A 60s real-time check remains ONLY as a
+labeled backstop for a missed-source hang (a bug signal), explicitly not the determinism mechanism.
+- Validated: determinism test passes ALL seeds (incl. the previously-failing 99999); a 1..64 seed
+  sweep of a gofer-file-write workload shows ZERO false deadlocks; detsched_test + kernel_test green.
+- Honest scope: this fixes false DEADLOCK. Full host-I/O-ORDER determinism (racing async
+  completions) remains a v2/sealed-world concern; in the sealed world there are no external waiters.
+
+### Canonical determinism test (committed)
+`make test TARGETS=//runsc/container/determinism:determinism_test` — the dead-simple, idiomatic
+check (no docker/orchestrator/rootless). Same seed → byte-identical workload output; different seed
+→ differs. This is the go-to "is determinism working?" test.
