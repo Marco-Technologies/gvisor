@@ -1,0 +1,25 @@
+{
+  "seed": 1,
+  "services": [
+    {
+      "name": "server",
+      "image": "busybox:latest",
+      "command": [
+        "sh",
+        "-c",
+        "mkdir -p /www && echo HELLO-FROM-SERVER > /www/hello && echo SERVER_LISTENING && httpd -f -p 5000 -h /www"
+      ],
+      "depends_on": []
+    },
+    {
+      "name": "client",
+      "image": "busybox:latest",
+      "command": [
+        "sh",
+        "-c",
+        "until wget -q -T2 -O /dev/null http://127.0.0.1:5000/hello 2>/dev/null; do sleep 0.2; done; echo CLIENT-CONNECTED; B=$(date -u +%s); echo \"VBEFORE=$B (sleeping 86400 virtual seconds = 1 day)\"; sleep 86400; A=$(date -u +%s); echo \"VAFTER=$A DELTA_SECONDS=$((A-B))\"; echo DEMO-DONE"
+      ],
+      "depends_on": ["server"]
+    }
+  ]
+}

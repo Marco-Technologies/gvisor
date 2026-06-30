@@ -128,7 +128,7 @@ func extractRootfs(image, destDir string) error {
 
 	// docker export <cid> | tar -x -C <destDir>
 	exportCmd := exec.Command("docker", "export", cid)
-	tarCmd := exec.Command("tar", "-x", "-C", destDir)
+	tarCmd := exec.Command("tar", "-x", "--no-same-owner", "-C", destDir)
 
 	// Pipe export stdout → tar stdin.
 	tarCmd.Stdin, err = exportCmd.StdoutPipe()

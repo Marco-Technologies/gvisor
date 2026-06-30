@@ -1,0 +1,15 @@
+{
+  "seed": 42,
+  "services": [
+    {
+      "name": "det-workload",
+      "image": "busybox:latest",
+      "command": [
+        "sh",
+        "-c",
+        "echo '=== CANONICAL DUMP BEGIN ==='; echo \"TIME_BEFORE=$(date -u +%Y-%m-%dT%H:%M:%SZ)\"; echo \"UPTIME_BEFORE=$(cat /proc/uptime | cut -d' ' -f1)\"; echo -n 'RANDOM_BYTES_1:'; dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -tx1 -An | tr -d ' \\n'; echo; echo -n 'RANDOM_U32_1:'; od -An -N4 -tu4 /dev/urandom | tr -d ' \\n'; echo; sleep 86400; echo \"TIME_AFTER=$(date -u +%Y-%m-%dT%H:%M:%SZ)\"; echo \"UPTIME_AFTER=$(cat /proc/uptime | cut -d' ' -f1)\"; echo -n 'RANDOM_BYTES_2:'; dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -tx1 -An | tr -d ' \\n'; echo; echo -n 'RANDOM_U32_2:'; od -An -N4 -tu4 /dev/urandom | tr -d ' \\n'; echo; echo '=== CANONICAL DUMP END ==='"
+      ],
+      "depends_on": []
+    }
+  ]
+}

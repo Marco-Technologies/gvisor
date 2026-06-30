@@ -64,9 +64,12 @@ type Config struct {
 	// Leave empty to suppress debug logging.
 	DebugLog string
 
-	// Privileged controls whether --rootless is omitted and --network=sandbox
-	// is used instead of --network=none. Multi-container sandboxes with the
-	// shared in-sandbox netstack require privileged runsc (root).
+	// Privileged controls whether --rootless is omitted. Multi-container
+	// sandboxes (create/start) require non-rootless (root) runsc. The network is
+	// --network=none in BOTH modes: all containers in one sandbox share that
+	// single loopback netstack, so they reach each other on 127.0.0.1 without any
+	// host-bridge veth. (--network=sandbox additionally creates a host veth pair,
+	// which is unnecessary here and fails/hangs during setup.)
 	Privileged bool
 }
 
@@ -74,16 +77,17 @@ type Config struct {
 // These flags are identical for every invocation in the session.
 func (c *Config) globalFlags() []string {
 	var flags []string
-	if c.Privileged {
-		// Privileged (root) mode: use the in-sandbox netstack so all services
-		// share a single deterministic network stack. --rootless is omitted
-		// because --rootless does not support --network=sandbox or the
-		// multi-container create/start protocol.
-		flags = append(flags, "--network=sandbox")
-	} else {
-		// Rootless mode: no shared netstack; services are isolated from each other
-		// at the network layer. Suitable for single-service specs.
-		flags = append(flags, "--rootless", "--network=none")
+	// --network=none gives the sandbox a loopback-only netstack with no host
+	// veth. All containers in one sandbox share this single netstack, so a client
+	// reaches a server on 127.0.0.1 deterministically. (--network=sandbox would
+	// also wire a host veth pair — unneeded for intra-sandbox traffic and the
+	// cause of a create-time hang.)
+	flags = append(flags, "--network=none")
+	if !c.Privileged {
+		// Rootless mode supports only single-container specs (runsc --rootless
+		// cannot create/start subcontainers). Multi-container specs must run
+		// non-rootless (root) — see lifecycle's privileged guard.
+		flags = append(flags, "--rootless")
 	}
 	flags = append(flags, "--ignore-cgroups")
 	if c.RootDir != "" {
@@ -198,6 +202,25 @@ func streamLines(r io.Reader, w io.Writer, prefix string, capture io.Writer) {
 	}
 }
 
+// Kill sends a signal (e.g. "TERM") to a container's init process via the
+// runsc control RPC. Unlike Delete, this does NOT SIGKILL the sandbox process:
+// it signals the application inside, allowing it to shut down gracefully. This
+// matters for determinism reporting: when the root (sandbox) container runs a
+// never-exiting service (e.g. a database), a graceful TERM lets the sentry
+// reach its clean-exit path (Loader.WaitExit) and emit the
+// "DetVisor: determinism digest" log line before teardown. A subsequent
+// Delete (SIGKILL) would skip that emit point entirely.
+//
+// It is best-effort: errors (e.g. container already gone) are returned but
+// callers typically log-and-continue.
+func (c *Config) Kill(containerID, signal string) error {
+	args := append(c.globalFlags(), "kill", containerID, signal)
+	if err := runCmd(c.RunscPath, args...); err != nil {
+		return fmt.Errorf("runsc kill %q %s: %w", containerID, signal, err)
+	}
+	return nil
+}
+
 // Delete force-deletes a container. It is safe to call even if the container
 // is not running or does not exist (best-effort cleanup).
 func (c *Config) Delete(containerID string) error {
@@ -262,13 +285,43 @@ func (c *Config) RunAttached(serviceName string, extraArgs ...string) error {
 
 // runCmd runs a runsc subcommand, streaming stderr to the caller's stderr and
 // capturing stdout. Returns an error if the command fails.
+//
+// IMPORTANT: cmd.Stdout must be an *os.File, NOT a *bytes.Buffer or any other
+// non-file io.Writer. When cmd.Stdout is not an *os.File, os/exec creates an
+// os.Pipe and a copy goroutine; cmd.Run()/Wait() then blocks until ALL write
+// ends of that pipe are closed. `runsc create` forks long-lived sandbox and
+// gofer daemons that inherit the pipe's write-fd and never close it, causing
+// runCmd to hang indefinitely. Using a real *os.File passes the fd directly to
+// the child without any pipe, so inherited daemons do not block Wait().
 func runCmd(runscPath string, args ...string) error {
-	var stdout bytes.Buffer
+	// Use a temp file for stdout so the fd is passed directly to the child
+	// process (no os.Pipe, no copy goroutine). Long-lived daemons forked by
+	// `runsc create` inherit the fd but closing it on their side has no effect
+	// on the orchestrator — Wait() returns as soon as the runsc process itself
+	// exits.
+	tmpFile, err := os.CreateTemp("", "detvisor-runsc-stdout-*")
+	if err != nil {
+		return fmt.Errorf("creating temp stdout file: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	defer os.Remove(tmpName)
+	defer tmpFile.Close()
+
 	cmd := exec.Command(runscPath, args...)
-	cmd.Stdout = &stdout
+	cmd.Stdout = tmpFile // *os.File → fd passed directly, no pipe
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%v (stdout: %s)", err, strings.TrimSpace(stdout.String()))
+	runErr := cmd.Run()
+
+	// Recover captured stdout for inclusion in any error message.
+	var captured string
+	if _, seekErr := tmpFile.Seek(0, io.SeekStart); seekErr == nil {
+		var buf strings.Builder
+		io.Copy(&buf, tmpFile) //nolint:errcheck // best-effort for error message
+		captured = strings.TrimSpace(buf.String())
+	}
+
+	if runErr != nil {
+		return fmt.Errorf("%v (stdout: %s)", runErr, captured)
 	}
 	return nil
 }

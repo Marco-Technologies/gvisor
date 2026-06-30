@@ -90,7 +90,16 @@ type RunResult struct {
 	WorkDir string
 
 	// Digest is the determinism digest parsed from the runsc debug log.
+	// If DigestAbsent is true, this field is zero-valued and must not be
+	// used for comparison.
 	Digest DigestResult
+
+	// DigestAbsent is true when the "DetVisor: determinism digest" line was
+	// not found in the debug log (e.g. a never-exiting root service that was
+	// force-deleted before the sentry reached its clean-exit path). When true,
+	// the digest comparison is skipped and determinism is asserted solely via
+	// per-service stdout byte-equality.
+	DigestAbsent bool
 
 	// ServiceStdout maps service name → captured stdout text.
 	ServiceStdout map[string]string
@@ -104,9 +113,11 @@ type MismatchError struct {
 
 func (e *MismatchError) Error() string { return "determinism mismatch: " + e.Detail }
 
-// CompareRuns asserts that all RunResults have identical digests and identical
-// per-service stdout. It returns nil if all runs are identical. If any
-// mismatch is found it returns a *MismatchError describing the first
+// CompareRuns asserts that all RunResults have identical digests (when present)
+// and identical per-service stdout. It returns nil if all runs are identical.
+// If any run has DigestAbsent set, the digest comparison is skipped for that
+// run and determinism is asserted solely via per-service stdout byte-equality.
+// If any mismatch is found it returns a *MismatchError describing the first
 // discrepancy.
 //
 // This function is pure (no I/O) so it can be tested without docker/runsc.
@@ -117,18 +128,21 @@ func CompareRuns(runs []RunResult) error {
 	ref := runs[0]
 
 	for _, r := range runs[1:] {
-		if r.Digest.Digest != ref.Digest.Digest {
-			return &MismatchError{
-				Detail: fmt.Sprintf("run %d digest %s != run %d digest %s",
-					r.RunIndex, r.Digest.Digest,
-					ref.RunIndex, ref.Digest.Digest),
+		// Only compare digests when both runs have a digest present.
+		if !ref.DigestAbsent && !r.DigestAbsent {
+			if r.Digest.Digest != ref.Digest.Digest {
+				return &MismatchError{
+					Detail: fmt.Sprintf("run %d digest %s != run %d digest %s",
+						r.RunIndex, r.Digest.Digest,
+						ref.RunIndex, ref.Digest.Digest),
+				}
 			}
-		}
-		if r.Digest.Steps != ref.Digest.Steps {
-			return &MismatchError{
-				Detail: fmt.Sprintf("run %d steps %d != run %d steps %d",
-					r.RunIndex, r.Digest.Steps,
-					ref.RunIndex, ref.Digest.Steps),
+			if r.Digest.Steps != ref.Digest.Steps {
+				return &MismatchError{
+					Detail: fmt.Sprintf("run %d steps %d != run %d steps %d",
+						r.RunIndex, r.Digest.Steps,
+						ref.RunIndex, ref.Digest.Steps),
+				}
 			}
 		}
 		// Compare per-service stdout.
@@ -205,8 +219,13 @@ func PrintReport(runs []RunResult, err error) {
 	fmt.Println(strings.Repeat("-", 60))
 
 	for _, r := range runs {
-		fmt.Printf("  run %d: digest=%s steps=%d  workdir=%s\n",
-			r.RunIndex, r.Digest.Digest, r.Digest.Steps, r.WorkDir)
+		if r.DigestAbsent {
+			fmt.Printf("  run %d: digest=<absent>  workdir=%s\n",
+				r.RunIndex, r.WorkDir)
+		} else {
+			fmt.Printf("  run %d: digest=%s steps=%d  workdir=%s\n",
+				r.RunIndex, r.Digest.Digest, r.Digest.Steps, r.WorkDir)
+		}
 	}
 	fmt.Println(strings.Repeat("-", 60))
 

@@ -47,11 +47,11 @@ type UpOptions struct {
 	Seed uint64
 
 	// Privileged controls whether privileged (root) runsc is used. When true,
-	// --rootless is omitted and --network=sandbox is used so all services share
-	// the deterministic in-sandbox netstack. When false, --rootless and
-	// --network=none are used; this only supports a single service because
-	// rootless runsc supports neither the multi-container create/start protocol
-	// nor --network=sandbox.
+	// --rootless is omitted so all services share the deterministic in-sandbox
+	// netstack via --network=none (all containers reach each other on 127.0.0.1
+	// with no host veth pair). When false, --rootless and --network=none are
+	// used; this only supports a single service because rootless runsc supports
+	// neither the multi-container create/start protocol nor shared subcontainers.
 	Privileged bool
 
 	// AbortOnExit, when true, makes Up return as soon as ANY single service
@@ -99,15 +99,16 @@ func Up(opts UpOptions) error {
 	}
 
 	// Multi-container sandboxes require privileged (root) runsc: rootless runsc
-	// supports neither the create/start multi-container protocol nor the shared
-	// --network=sandbox netstack. Fail early with a clear, actionable message
-	// rather than letting runsc emit a cryptic "Rootless mode not supported with
-	// create" error mid-launch.
+	// supports neither the create/start multi-container protocol nor shared
+	// subcontainers (--network=none is used in both modes; the issue is the
+	// rootless restriction on create/start, not the network flag). Fail early
+	// with a clear, actionable message rather than letting runsc emit a cryptic
+	// "Rootless mode not supported with create" error mid-launch.
 	if len(ordered) > 1 && !opts.Privileged {
 		return fmt.Errorf("spec has %d services but --privileged was not set: "+
 			"multi-container sandboxes and inter-service networking require "+
 			"privileged (root) runsc (rootless runsc supports neither "+
-			"multi-container create/start nor --network=sandbox). Re-run as root "+
+			"multi-container create/start nor shared subcontainers). Re-run as root "+
 			"with --privileged, e.g. 'sudo detvisor-compose up --privileged -f %s'",
 			len(ordered), opts.SpecPath)
 	}

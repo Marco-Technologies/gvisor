@@ -67,11 +67,12 @@ Flags (shared):
   --seed          Seed override (uint64). Overrides the spec's 'seed' field.
 
 Flags (up and verify):
-  --privileged    Use privileged (non-rootless) runsc with --network=sandbox.
-                  Required for multi-container specs and specs that use the
-                  shared in-sandbox netstack. Must be run as root. Without it,
-                  only single-service specs are supported (rootless,
-                  --network=none).
+  --privileged    Use privileged (non-rootless) runsc with --network=none.
+                  All containers in the sandbox share one loopback netstack and
+                  reach each other on 127.0.0.1 with no host veth pair.
+                  Required for multi-container specs. Must be run as root.
+                  Without it, only single-service specs are supported
+                  (rootless, --network=none).
 
 Flags (up only):
   --abort-on-exit Return as soon as ANY service container exits, then
@@ -115,7 +116,7 @@ func runUp(args []string) {
 	seed := fs.Uint64("seed", 0, "determinism seed (overrides spec)")
 	runscPath := fs.String("runsc", lifecycle.DefaultRunscPath(), "path to runsc binary")
 	workDir := fs.String("workdir", "", "work directory (default: temp dir)")
-	privileged := fs.Bool("privileged", false, "use privileged (non-rootless) runsc with --network=sandbox (required for multi-container/networked specs; must be root)")
+	privileged := fs.Bool("privileged", false, "use privileged (non-rootless) runsc with --network=none; all containers share one loopback netstack, no host veth (required for multi-container/networked specs; must be root)")
 	abortOnExit := fs.Bool("abort-on-exit", false, "return as soon as ANY service exits, then tear down the rest (like docker-compose --abort-on-container-exit); useful for server+client specs where the server never exits")
 
 	if err := fs.Parse(args); err != nil {
@@ -149,7 +150,7 @@ func runVerify(args []string) {
 	runs := fs.Int("runs", 2, "number of runs to execute and compare")
 	seed := fs.Uint64("seed", 0, "determinism seed (overrides spec)")
 	runscPath := fs.String("runsc", lifecycle.DefaultRunscPath(), "path to runsc binary")
-	privileged := fs.Bool("privileged", false, "use privileged (non-rootless) runsc with --network=sandbox")
+	privileged := fs.Bool("privileged", false, "use privileged (non-rootless) runsc with --network=none; all containers share one loopback netstack, no host veth")
 
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintf(os.Stderr, "verify: %v\n", err)
