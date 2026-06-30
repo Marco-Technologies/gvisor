@@ -161,7 +161,7 @@ func (s *Socket) blockingAccept(t *kernel.Task, peerAddr *transport.Address) (tr
 			return ep, err
 		}
 
-		if err := t.Block(ch); err != nil {
+		if err := t.BlockOnChannel(s, ch); err != nil {
 			return nil, syserr.FromError(err)
 		}
 	}
@@ -705,7 +705,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 			break
 		}
 
-		if err = t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+		if err = t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
 				err = linuxerr.ErrWouldBlock
 			}
@@ -906,7 +906,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			dst = dst.DropFirst64(n)
 		}
 
-		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+		if err := t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 			if total > 0 {
 				err = nil
 			}

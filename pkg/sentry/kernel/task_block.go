@@ -215,6 +215,36 @@ func (t *Task) BlockOn(w waiter.Waitable, mask waiter.EventMask) bool {
 	return err == nil
 }
 
+// BlockOnChannel blocks t on a wake channel ch that the caller has ALREADY
+// registered on Waitable w (via w.EventRegister). It is the counterpart to
+// BlockOn for the many I/O loops — socket accept/connect/recv/send, etc. — that
+// register their own waiter.ChannelEntry once and then re-check readiness around
+// each block. Behaviorally it is identical to Block(ch); the only addition is
+// that it records w's external-ness for the deterministic scheduler (exactly as
+// BlockOn does at line 213), so a wait completable by a NON-task goroutine
+// (netstack delivery, host-FD readiness) is not misclassified as a structural
+// deadlock. In non-deterministic mode the recorded flag is consumed and ignored
+// by block(), so behavior is byte-for-byte unchanged.
+//
+// Preconditions: The caller must be running on the task goroutine, and must have
+// registered a channel entry on w whose channel is ch.
+func (t *Task) BlockOnChannel(w waiter.Waitable, ch <-chan struct{}) error {
+	t.blockExternal = isExternallyNotified(w)
+	return t.Block(ch)
+}
+
+// BlockWithDeadlineOn is to BlockWithDeadline what BlockOnChannel is to Block:
+// for callers that registered their own channel entry on Waitable w, it records
+// w's external-ness for the deterministic scheduler and then blocks with the
+// given (optional) deadline. See BlockOnChannel for the rationale.
+//
+// Preconditions: The caller must be running on the task goroutine, and must have
+// registered a channel entry on w whose channel is ch.
+func (t *Task) BlockWithDeadlineOn(w waiter.Waitable, ch <-chan struct{}, haveDeadline bool, deadline ktime.Time) error {
+	t.blockExternal = isExternallyNotified(w)
+	return t.BlockWithDeadline(ch, haveDeadline, deadline)
+}
+
 // block blocks a task on one of many events.
 // N.B. defer is too expensive to be used here.
 //

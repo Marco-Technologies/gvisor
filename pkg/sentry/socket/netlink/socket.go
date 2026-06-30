@@ -279,6 +279,16 @@ func (s *Socket) EventUnregister(e *waiter.Entry) {
 	s.ep.EventUnregister(e)
 }
 
+// ExternallyNotified implements the deterministic-scheduler hint that a task
+// blocked on this socket may be woken by a non-task goroutine. Netlink
+// readiness is driven through the underlying transport endpoint's
+// waiter.Queue rather than exclusively by the blocked task, so a task waiting
+// on netlink I/O is waiting on outstanding work, not deadlocked. Used only in
+// DetVisor deterministic mode; ignored otherwise.
+func (s *Socket) ExternallyNotified() bool {
+	return true
+}
+
 // Passcred implements transport.Credentialer.Passcred.
 func (s *Socket) Passcred() bool {
 	return s.ep.SocketOptions().GetPassCred()
@@ -797,7 +807,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			return int(n), mflags, from, fromLen, socket.ControlMessages{Unix: r.Control}, syserr.FromError(err)
 		}
 
-		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+		if err := t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
 				return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrTryAgain
 			}

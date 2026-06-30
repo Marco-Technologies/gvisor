@@ -401,7 +401,7 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 	s.eventRegisterTransient(&e)
 	defer s.eventUnregisterTransient(&e)
 	if s.Readiness(writableMask)&writableMask == 0 {
-		if err := t.Block(ch); err != nil {
+		if err := t.BlockOnChannel(s, ch); err != nil {
 			return syserr.FromError(err)
 		}
 	}
@@ -453,7 +453,7 @@ func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking 
 		var ch chan struct{}
 		for linuxerr.Equals(linuxerr.ErrWouldBlock, syscallErr) {
 			if ch != nil {
-				if syscallErr = t.Block(ch); syscallErr != nil {
+				if syscallErr = t.BlockOnChannel(s, ch); syscallErr != nil {
 					break
 				}
 			} else {
@@ -614,7 +614,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 				break
 			}
 			if ch != nil {
-				if err = t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+				if err = t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 					if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
 						err = linuxerr.ErrWouldBlock
 					}
@@ -822,7 +822,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 				panic(fmt.Sprintf("CopyInTo: got (%d, %v), wanted (0, %v)", n, err, err))
 			}
 			if ch != nil {
-				if err = t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+				if err = t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 					if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
 						err = linuxerr.ErrWouldBlock
 					}

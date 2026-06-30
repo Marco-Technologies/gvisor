@@ -842,7 +842,7 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 
 	// It's pending, so we have to wait for a notification, and fetch the
 	// result once the wait completes.
-	if err := t.Block(ch); err != nil {
+	if err := t.BlockOnChannel(s, ch); err != nil {
 		return syserr.FromError(err)
 	}
 
@@ -950,7 +950,7 @@ func (s *sock) blockingAccept(t *kernel.Task, peerAddr *tcpip.FullAddress) (tcpi
 			return ep, wq, syserr.TranslateNetstackError(err)
 		}
 
-		if err := t.Block(ch); err != nil {
+		if err := t.BlockOnChannel(s, ch); err != nil {
 			return nil, nil, syserr.FromError(err)
 		}
 	}
@@ -3373,7 +3373,7 @@ func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDe
 		}
 		dst = dst.DropFirst(rn)
 
-		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+		if err := t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 			if n > 0 {
 				return n, msgFlags, senderAddr, senderAddrLen, controlMessages, nil
 			}
@@ -3445,7 +3445,7 @@ func (s *sock) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags 
 				// Don't wait immediately after registration in case more data
 				// became available between when we last checked and when we setup
 				// the notification.
-				if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+				if err := t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 					if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
 						return int(total), syserr.ErrTryAgain
 					}

@@ -260,6 +260,12 @@ func (s *socketOperations) EventUnregister(e *waiter.Entry) {
 	stack.notifier.UpdateFD(s.fd)
 }
 
+// ExternallyNotified implements the deterministic scheduler's external-waiter
+// predicate. Plugin-stack sockets are backed by an external plugin network
+// stack whose I/O thread delivers readiness events via a non-task goroutine,
+// so waits on these sockets are genuinely external (not a structural deadlock).
+func (s *socketOperations) ExternallyNotified() bool { return true }
+
 // Readiness implements socket.Socket.Readiness.
 func (s *socketOperations) Readiness(mask waiter.EventMask) waiter.EventMask {
 	var events waiter.EventMask
@@ -825,7 +831,7 @@ func (s *socketOperations) waitEvent(ctx context.Context, event waiter.EventMask
 	// If this happens and we don't check readiness again, we would miss
 	// the event and get blocked forever.
 	if s.Readiness(event|waiter.EventErr|waiter.EventHUp) == 0 {
-		err = t.Block(ch)
+		err = t.BlockOnChannel(s, ch)
 	}
 
 	s.EventUnregister(&e)
@@ -841,7 +847,7 @@ func (s *socketOperations) waitEventT(ctx context.Context, event waiter.EventMas
 	s.EventRegister(&e)
 
 	if s.Readiness(event|waiter.EventErr|waiter.EventHUp) == 0 {
-		err = t.BlockWithDeadline(ch, true, deadline)
+		err = t.BlockWithDeadlineOn(s, ch, true, deadline)
 	}
 
 	s.EventUnregister(&e)
