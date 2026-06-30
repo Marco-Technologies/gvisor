@@ -16,12 +16,14 @@ package gofer
 
 import (
 	"fmt"
+	"sort"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
@@ -312,6 +314,21 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 			})
 		}
 	}
+	// In deterministic mode, sort real + synthetic children by name so that
+	// two same-seed runs produce byte-identical getdents output regardless of
+	// host filesystem ordering (ext4 hash-tree order, etc.) or Go map
+	// iteration order for synthetic entries. "." and ".." are always first
+	// (indices 0 and 1) and are left untouched.
+	if k := kernel.KernelFromContext(ctx); k != nil && k.Deterministic() && len(dirents) > 2 {
+		sort.Slice(dirents[2:], func(i, j int) bool {
+			return dirents[i+2].Name < dirents[j+2].Name
+		})
+		// Rewrite NextOff to match the new order.
+		for i := range dirents {
+			dirents[i].NextOff = int64(i + 1)
+		}
+	}
+
 	// Cache dirents for future directoryFDs if permitted.
 	if d.inode.cachedMetadataAuthoritative() {
 		d.dirents = dirents
