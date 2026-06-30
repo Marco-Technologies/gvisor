@@ -3881,6 +3881,15 @@ func (s *sock) EventUnregister(e *waiter.Entry) {
 	s.Queue.EventUnregister(e)
 }
 
+// ExternallyNotified implements the deterministic scheduler's external-waiter
+// predicate: a netstack socket's readiness is delivered by netstack's own
+// (non-task) goroutines via the embedded waiter.Queue, so a task blocked on it
+// is waiting on outstanding network I/O, not deadlocked. Used only in DetVisor
+// deterministic mode; ignored otherwise.
+func (s *sock) ExternallyNotified() bool {
+	return true
+}
+
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (s *sock) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
 	if mappablePacketEP, ok := s.Endpoint.(stack.MappablePacketEndpoint); ok {

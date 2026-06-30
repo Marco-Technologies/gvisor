@@ -56,6 +56,30 @@ func (t *Task) BlockWithTimeout(C chan struct{}, haveTimeout bool, timeout time.
 	return remainingTimeout, err
 }
 
+// externallyNotified is an optional interface a waiter.Waitable may implement
+// to report that its readiness can be delivered by a NON-task goroutine (host-FD
+// readiness via pkg/fdnotifier, netstack delivery, etc.) rather than only by
+// another task. The deterministic scheduler uses this to distinguish a task
+// blocked on outstanding external I/O (not a deadlock — an external goroutine
+// may still wake it) from a task blocked with nothing left to wake it (a
+// structural deadlock). A Waitable that does not implement this interface is
+// treated as task-driven (not external).
+type externallyNotified interface {
+	// ExternallyNotified reports whether readiness for this Waitable can be
+	// delivered by a non-task goroutine.
+	ExternallyNotified() bool
+}
+
+// isExternallyNotified reports whether waiting on w may be completed by a
+// non-task goroutine. It is conservative: it returns true only when w explicitly
+// declares itself externally notified. Callers that are unsure should prefer to
+// treat a source as external (waiting longer is safe; under-marking risks a
+// false deadlock).
+func isExternallyNotified(w waiter.Waitable) bool {
+	en, ok := w.(externallyNotified)
+	return ok && en.ExternallyNotified()
+}
+
 // BlockWithTimeoutOn implements context.Context.BlockWithTimeoutOn.
 //
 // Preconditions: The caller must be running on the task goroutine.
@@ -63,6 +87,10 @@ func (t *Task) BlockWithTimeoutOn(w waiter.Waitable, mask waiter.EventMask, time
 	e, ch := waiter.NewChannelEntry(mask)
 	w.EventRegister(&e)
 	defer w.EventUnregister(&e)
+	// Record external-ness for the block() that BlockWithTimeout drives. This is
+	// the boundary where the concrete Waitable type is known; block() only sees
+	// the raw channel. Cleared by block() after it is consumed.
+	t.blockExternal = isExternallyNotified(w)
 	left, err := t.BlockWithTimeout(ch, true, timeout)
 	return left, err == nil
 }
@@ -179,6 +207,10 @@ func (t *Task) BlockOn(w waiter.Waitable, mask waiter.EventMask) bool {
 	e, ch := waiter.NewChannelEntry(mask)
 	w.EventRegister(&e)
 	defer w.EventUnregister(&e)
+	// Record external-ness for the block() that Block drives. This is the
+	// boundary where the concrete Waitable type is known; block() only sees the
+	// raw channel. Cleared by block() after it is consumed.
+	t.blockExternal = isExternallyNotified(w)
 	err := t.Block(ch)
 	return err == nil
 }
@@ -192,6 +224,15 @@ func (t *Task) block(C <-chan struct{}, timerChan <-chan struct{}) error {
 	if sync.RaceEnabled {
 		t.assertTaskGoroutine()
 	}
+
+	// Consume the transient external-ness flag set by BlockOn /
+	// BlockWithTimeoutOn (the only entry points that see the Waitable). Reset it
+	// unconditionally and up front — including before the already-done fast path
+	// below — so that a stale true can never leak into a subsequent block path
+	// (Block / BlockWithDeadline / futex / task-driven waits carry no Waitable
+	// and must default to external=false).
+	external := t.blockExternal
+	t.blockExternal = false
 
 	// Fast path if the request is already done.
 	select {
@@ -241,8 +282,10 @@ func (t *Task) block(C <-chan struct{}, timerChan <-chan struct{}) error {
 
 		// Park releases the token and blocks until the scheduler grants it
 		// back. On return, the task is RUNNING again and at least one wake
-		// channel has len > 0.
-		t.k.detSched.Park(tid, wake)
+		// channel has len > 0. external tells the scheduler whether this wait
+		// can be completed by a non-task goroutine (host FD / netstack), so it
+		// is not counted as a deadlock candidate.
+		t.k.detSched.Park(tid, wake, external)
 
 		// Drain in fixed priority order (deterministic choice).
 		// Each select uses a non-blocking receive so we can inspect all

@@ -741,6 +741,25 @@ func (s *Socket) EventUnregister(e *waiter.Entry) {
 	s.ep.EventUnregister(e)
 }
 
+// ExternallyNotified implements the deterministic scheduler's external-waiter
+// predicate. A unix-domain socket's transport endpoint may be host-FD-backed
+// (a connectionedEndpoint with a boundSocketFD registered with pkg/fdnotifier,
+// whose readiness is delivered by the non-task epoll goroutine), in which case
+// the wait is genuinely external. A purely in-sentry unix socket is instead
+// task-driven (its peer is another task), and would be correctly handled by the
+// task scheduler.
+//
+// We deliberately return true unconditionally rather than inspecting the
+// endpoint type: this is the conservative-correct choice the deterministic
+// scheduler asks for. Over-marking an in-sentry unix socket as external only
+// makes the deadlock poller wait longer (safe, and the labeled long-real-time
+// backstop still surfaces a genuine hang as a warning); under-marking a
+// host-backed one would risk a FALSE deadlock. Used only in DetVisor
+// deterministic mode; ignored otherwise.
+func (s *Socket) ExternallyNotified() bool {
+	return true
+}
+
 // Shutdown implements the linux syscall shutdown(2) for sockets backed by
 // a transport.Endpoint.
 func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {

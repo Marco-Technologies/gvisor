@@ -421,8 +421,11 @@ func TestNilSchedulerEnabled(t *testing.T) {
 	if snap := s.BlockedSnapshot(); snap != nil {
 		t.Errorf("nil Scheduler.BlockedSnapshot() = %v, want nil", snap)
 	}
-	if s.Deadlocked() {
-		t.Error("nil Scheduler.Deadlocked() returned true")
+	if idle, ext, tot := s.Quiescent(); idle || ext != 0 || tot != 0 {
+		t.Errorf("nil Scheduler.Quiescent() = (%v, %d, %d), want (false, 0, 0)", idle, ext, tot)
+	}
+	if s.TryGrant() {
+		t.Error("nil Scheduler.TryGrant() returned true")
 	}
 }
 
@@ -432,7 +435,7 @@ func TestNilSchedulerNoPanic(t *testing.T) {
 	s.Acquire(1)
 	s.Release(1)
 	ch, _ := makeBufCh()
-	s.Park(1, []<-chan struct{}{ch})
+	s.Park(1, []<-chan struct{}{ch}, false)
 	s.Unregister(1)
 }
 
@@ -524,7 +527,9 @@ func TestAcquireReleaseTwoTasks(t *testing.T) {
 // --- Park/wake tests ----------------------------------------------------------
 
 // TestParkBlockedNotSelected: BLOCKED tasks with no ready channels are excluded
-// from selection; setting deadlocked must follow.
+// from selection; the scheduler stays idle (holder == 0) but does NOT latch any
+// terminal state — the structural deadlock decision is made by the kernel poller
+// via Quiescent, not by the scheduler.
 func TestParkBlockedNotSelected(t *testing.T) {
 	s := newSchedNoQ(0)
 
@@ -539,14 +544,30 @@ func TestParkBlockedNotSelected(t *testing.T) {
 	s.holder = 0
 	s.grantNextLocked()
 	winner := s.holder
-	dl := s.deadlocked
 	s.mu.Unlock()
 
 	if winner != 0 {
 		t.Errorf("selected task %d despite no ready wake channels; want 0", winner)
 	}
-	if !dl {
-		t.Error("deadlocked flag not set when all blocked and no ready channels")
+
+	// Quiescent reports the structural state for the poller: idle, two blocked
+	// tasks, no external waiter.
+	idle, ext, tot := s.Quiescent()
+	if !idle {
+		t.Error("Quiescent: expected idle (holder == 0)")
+	}
+	if tot != 2 {
+		t.Errorf("Quiescent: blockedTotal = %d, want 2", tot)
+	}
+	if ext != 0 {
+		t.Errorf("Quiescent: blockedExternal = %d, want 0", ext)
+	}
+
+	// The scheduler is NOT latched: if a wake channel becomes ready, a later
+	// TryGrant must still be able to grant the token.
+	ch1 <- struct{}{}
+	if !s.TryGrant() {
+		t.Error("TryGrant made no progress after a wake channel became ready (scheduler wrongly latched)")
 	}
 }
 
@@ -732,8 +753,9 @@ func TestQuiescenceCallbackInvoked(t *testing.T) {
 	}
 }
 
-// TestQuiescenceFalseDeadlock: when onQuiesce returns false the scheduler sets
-// Deadlocked() and does not hang.
+// TestQuiescenceFalseDeadlock: when onQuiesce returns false the scheduler stays
+// idle (holder == 0) and does not hang. It does NOT latch a terminal state; the
+// structural-deadlock condition is reported through Quiescent for the poller.
 func TestQuiescenceFalseDeadlock(t *testing.T) {
 	invoked := 0
 	onQ := func() bool {
@@ -750,24 +772,24 @@ func TestQuiescenceFalseDeadlock(t *testing.T) {
 	s.holder = 0
 	s.grantNextLocked()
 	winner := s.holder
-	dl := s.deadlocked
 	s.mu.Unlock()
 
 	if invoked == 0 {
 		t.Error("onQuiesce was not called")
 	}
 	if winner != 0 {
-		t.Errorf("holder should be 0 on deadlock, got %d", winner)
+		t.Errorf("holder should be 0 when no task is runnable, got %d", winner)
 	}
-	if !dl {
-		t.Error("deadlocked flag not set after onQuiesce returned false")
-	}
-	if !s.Deadlocked() {
-		t.Error("Deadlocked() returned false after deadlock")
+	// Structural-deadlock condition reported (idle, one blocked task, no
+	// external waiter), but the scheduler is not latched.
+	idle, ext, tot := s.Quiescent()
+	if !idle || tot != 1 || ext != 0 {
+		t.Errorf("Quiescent() = (%v, %d, %d), want (true, 0, 1)", idle, ext, tot)
 	}
 }
 
-// TestQuiescenceNilOnQuiesce: a nil onQuiesce is treated as "always return false".
+// TestQuiescenceNilOnQuiesce: a nil onQuiesce is treated as "always return
+// false"; the scheduler stays idle without panicking.
 func TestQuiescenceNilOnQuiesce(t *testing.T) {
 	s := NewScheduler(0, nil)
 	ch := make(chan struct{}, 1)
@@ -777,16 +799,19 @@ func TestQuiescenceNilOnQuiesce(t *testing.T) {
 	s.insertBlockedIDs(1)
 	s.holder = 0
 	s.grantNextLocked() // must not panic
+	winner := s.holder
 	s.mu.Unlock()
 
-	if !s.Deadlocked() {
-		t.Error("expected Deadlocked() == true with nil onQuiesce and no ready channels")
+	if winner != 0 {
+		t.Errorf("holder should be 0 with nil onQuiesce and no ready channels, got %d", winner)
 	}
 }
 
-// TestDeadlockedIsTerminal: once Deadlocked is set, subsequent grantNextLocked
-// calls are no-ops.
-func TestDeadlockedIsTerminal(t *testing.T) {
+// TestNotLatchedAfterIdle: after the scheduler goes idle with all tasks blocked
+// and no ready channel (the old "terminal deadlock"), it must NOT latch — once a
+// wake channel becomes ready, TryGrant grants the token. This is the core
+// behavioral change from the removed terminal-deadlock latch.
+func TestNotLatchedAfterIdle(t *testing.T) {
 	s := newSchedNoQ(0)
 	ch := make(chan struct{}, 1)
 
@@ -794,19 +819,169 @@ func TestDeadlockedIsTerminal(t *testing.T) {
 	s.tasks[1] = &taskState{id: 1, status: statusBlocked, wakeChans: []<-chan struct{}{ch}}
 	s.insertBlockedIDs(1)
 	s.holder = 0
-	s.grantNextLocked() // triggers deadlock
-	if !s.deadlocked {
+	s.grantNextLocked() // goes idle: no runnable task, onQuiesce false
+	if s.holder != 0 {
 		s.mu.Unlock()
-		t.Fatal("not deadlocked after first grantNextLocked")
+		t.Fatalf("expected idle (holder == 0) after grantNextLocked, got %d", s.holder)
 	}
-	// Signal channel — but deadlock prevents any further grants.
-	ch <- struct{}{}
-	s.grantNextLocked() // must be a no-op
-	winner := s.holder
 	s.mu.Unlock()
 
-	if winner != 0 {
-		t.Errorf("deadlocked scheduler granted token to %d; want 0", winner)
+	// An async wake lands. A later TryGrant (as the kernel poller would issue)
+	// must pick it up and grant the token — proving no terminal latch.
+	ch <- struct{}{}
+	if !s.TryGrant() {
+		t.Fatal("TryGrant made no progress after the wake channel became ready")
+	}
+	if s.Holder() != 1 {
+		t.Errorf("after TryGrant: Holder() = %d, want 1", s.Holder())
+	}
+}
+
+// --- External-waiter accounting + TryGrant / Quiescent tests ------------------
+
+// TestExternalWaiterAccountingPark verifies that Park(external=true) increments
+// externalWaiters and that being granted the token (BLOCKED → RUNNING)
+// decrements it back to zero.
+func TestExternalWaiterAccountingPark(t *testing.T) {
+	const timeout = 2 * time.Second
+	s := newSchedNoQ(0)
+	s.Register(1)
+	s.Register(2)
+
+	// Pre-signal the wake channel so Park's grantNextLocked sees it ready and
+	// immediately re-grants task 2 (BLOCKED → RUNNING), exercising the decrement.
+	wakeC, rWakeC := makeBufCh()
+	wakeC <- struct{}{}
+
+	parkDone := make(chan struct{})
+	go func() {
+		s.Acquire(2)
+		// While task 2 is RUNNING, no external waiter yet.
+		if _, ext, _ := s.Quiescent(); ext != 0 {
+			panic("externalWaiters non-zero before any external park")
+		}
+		s.Park(2, []<-chan struct{}{rWakeC}, true)
+		close(parkDone)
+	}()
+	go func() {
+		s.Acquire(1)
+		s.Unregister(1)
+	}()
+
+	select {
+	case <-parkDone:
+	case <-time.After(timeout):
+		t.Fatalf("Park did not return within %v", timeout)
+	}
+
+	// Task 2 was granted (RUNNING) again, so the external-waiter count must be
+	// balanced back to zero.
+	if _, ext, _ := s.Quiescent(); ext != 0 {
+		t.Errorf("externalWaiters = %d after external waiter was granted, want 0", ext)
+	}
+}
+
+// TestExternalWaiterAccountingUnregister verifies that unregistering a task that
+// is BLOCKED as an external waiter decrements externalWaiters.
+func TestExternalWaiterAccountingUnregister(t *testing.T) {
+	s := newSchedNoQ(0)
+
+	ch := make(chan struct{}, 1) // empty: task stays blocked
+	s.mu.Lock()
+	s.tasks[1] = &taskState{id: 1, status: statusBlocked, wakeChans: []<-chan struct{}{ch}, external: true}
+	s.insertBlockedIDs(1)
+	s.externalWaiters = 1
+	s.holder = 0
+	s.mu.Unlock()
+
+	if _, ext, _ := s.Quiescent(); ext != 1 {
+		t.Fatalf("setup: externalWaiters = %d, want 1", ext)
+	}
+
+	s.Unregister(1)
+
+	if _, ext, tot := s.Quiescent(); ext != 0 || tot != 0 {
+		t.Errorf("after Unregister of external waiter: (ext, tot) = (%d, %d), want (0, 0)", ext, tot)
+	}
+}
+
+// TestQuiescentExternalVsInternal verifies that Quiescent distinguishes external
+// from internal (task-driven) blocked tasks: an external park is reported in
+// blockedExternal, an internal one is not.
+func TestQuiescentExternalVsInternal(t *testing.T) {
+	s := newSchedNoQ(0)
+
+	chA := make(chan struct{}, 1) // internal waiter, empty
+	chB := make(chan struct{}, 1) // external waiter, empty
+	s.mu.Lock()
+	s.tasks[1] = &taskState{id: 1, status: statusBlocked, wakeChans: []<-chan struct{}{chA}, external: false}
+	s.tasks[2] = &taskState{id: 2, status: statusBlocked, wakeChans: []<-chan struct{}{chB}, external: true}
+	s.insertBlockedIDs(1)
+	s.insertBlockedIDs(2)
+	s.externalWaiters = 1
+	s.holder = 0
+	s.mu.Unlock()
+
+	idle, ext, tot := s.Quiescent()
+	if !idle {
+		t.Error("Quiescent: expected idle")
+	}
+	if tot != 2 {
+		t.Errorf("Quiescent: blockedTotal = %d, want 2", tot)
+	}
+	if ext != 1 {
+		t.Errorf("Quiescent: blockedExternal = %d, want 1", ext)
+	}
+}
+
+// TestTryGrantGrantsAfterWake verifies that TryGrant makes no progress while all
+// blocked tasks' channels are empty, then grants the token once a wake channel
+// becomes ready (the kernel poller's async-wake resume path).
+func TestTryGrantGrantsAfterWake(t *testing.T) {
+	s := newSchedNoQ(0)
+
+	ch := make(chan struct{}, 1) // empty
+	s.mu.Lock()
+	s.tasks[1] = &taskState{id: 1, status: statusBlocked, wakeChans: []<-chan struct{}{ch}}
+	s.insertBlockedIDs(1)
+	s.holder = 0
+	s.mu.Unlock()
+
+	// No ready channel: TryGrant must not grant.
+	if s.TryGrant() {
+		t.Fatal("TryGrant granted the token with no ready wake channel")
+	}
+	if s.Holder() != 0 {
+		t.Errorf("Holder() = %d after failed TryGrant, want 0", s.Holder())
+	}
+
+	// Wake lands asynchronously.
+	ch <- struct{}{}
+
+	// Now TryGrant must grant task 1.
+	if !s.TryGrant() {
+		t.Fatal("TryGrant made no progress after the wake channel became ready")
+	}
+	if s.Holder() != 1 {
+		t.Errorf("after TryGrant: Holder() = %d, want 1", s.Holder())
+	}
+}
+
+// TestTryGrantNoOpWhenHeld verifies that TryGrant is a no-op (returns false)
+// when a task already holds the token — the poller must stay out of the way
+// while the system is making progress.
+func TestTryGrantNoOpWhenHeld(t *testing.T) {
+	s := newSchedNoQ(1)
+	s.Register(1)
+	s.Acquire(1)
+	if s.Holder() != 1 {
+		t.Fatalf("setup: Holder() = %d, want 1", s.Holder())
+	}
+	if s.TryGrant() {
+		t.Error("TryGrant returned true while a task held the token")
+	}
+	if s.Holder() != 1 {
+		t.Errorf("TryGrant changed the holder: got %d, want 1", s.Holder())
 	}
 }
 
@@ -878,7 +1053,7 @@ func TestParkRealGoroutine(t *testing.T) {
 	// Task 2 goroutine: wait for the token (task 1 will release it), then park.
 	go func() {
 		s.Acquire(2)
-		s.Park(2, []<-chan struct{}{rWakeC})
+		s.Park(2, []<-chan struct{}{rWakeC}, false)
 		close(parkDone)
 	}()
 

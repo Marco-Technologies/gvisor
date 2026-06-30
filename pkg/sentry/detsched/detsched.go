@@ -59,6 +59,15 @@ type taskState struct {
 	// NON-DESTRUCTIVELY to determine runnability — it never receives from these
 	// channels. The task drains them itself after being granted the token.
 	wakeChans []<-chan struct{}
+
+	// external is true when this task parked (status == statusBlocked) waiting
+	// on a wake that can only be delivered by a NON-task goroutine (e.g. host-FD
+	// readiness via pkg/fdnotifier, or netstack delivery). Such a wait is NOT a
+	// deadlock even when no other task is runnable, because an external goroutine
+	// may still complete it. It is meaningful only while status == statusBlocked;
+	// it is used solely to keep Scheduler.externalWaiters accurate per park/grant
+	// cycle.
+	external bool
 }
 
 // isRunnable reports whether st may be selected as the next token holder.
@@ -148,19 +157,30 @@ type Scheduler struct {
 	// onQuiesce is called when grantNextLocked finds no runnable task but there
 	// are BLOCKED tasks. It should advance virtual time / fire a timer so that
 	// at least one wake channel becomes ready, then return true. If no timer is
-	// pending it must return false, indicating a deterministic deadlock: the
-	// scheduler leaves holder == 0 and returns; the last releaser's call-site
-	// returns normally, and the caller can detect the quiescent-deadlock
-	// condition via Deadlocked(). May be nil (treated as "always false").
+	// pending it must return false: the scheduler then simply leaves holder == 0
+	// and returns idle. It does NOT latch a terminal deadlock — declaring a
+	// deadlock is the kernel poller's responsibility, since a parked task may be
+	// waiting on an external (non-task) wake source that no virtual timer
+	// represents (see externalWaiters). May be nil (treated as "always false").
 	// Protected by mu — called with mu held; it must not re-enter the scheduler.
 	// +checklocks:mu
 	onQuiesce func() bool
 
-	// deadlocked is set to true when grantNextLocked exhausts all quiescence
-	// callbacks without finding a runnable task. It is a permanent terminal
-	// state: once set, grantNextLocked is a no-op. Protected by mu.
+	// externalWaiters counts the BLOCKED tasks that parked waiting on an
+	// EXTERNALLY-NOTIFIED wake source (Park called with external == true). It is
+	// incremented when such a task parks and decremented when that task is
+	// granted the token (BLOCKED → RUNNING) or is unregistered while BLOCKED.
+	//
+	// A non-zero externalWaiters means at least one parked task may still be
+	// woken by a non-task goroutine (host-FD readiness, netstack delivery), so
+	// an idle scheduler with no pending timer is NOT necessarily deadlocked —
+	// it may merely be waiting on outstanding external I/O (matching Linux).
+	// The deadlock DECISION (made by the kernel poller via Quiescent) is
+	// therefore structural: it depends on externalWaiters, a deterministic fact
+	// about what the guest is blocked on, never on wall-clock time.
+	// Protected by mu.
 	// +checklocks:mu
-	deadlocked bool
+	externalWaiters int
 
 	// digest is a rolling hash over the sequence of task IDs chosen by
 	// grantNextLocked. It is advanced exactly once per token grant (in
@@ -219,17 +239,56 @@ func (s *Scheduler) Enabled() bool {
 	return s != nil
 }
 
-// Deadlocked reports whether the scheduler has reached a terminal quiescent
-// deadlock: all tasks are BLOCKED, no wake channels are ready, and onQuiesce
-// returned false (no pending timer). In this state no further progress is
-// possible. Returns false on a nil *Scheduler.
-func (s *Scheduler) Deadlocked() bool {
+// Quiescent reports the scheduler's current blocking state. It is the input the
+// kernel poller uses to make the (structural) deadlock decision; the scheduler
+// itself never declares a deadlock.
+//
+//   - idle is true when no task holds the run token (holder == 0). When idle is
+//     false a task is running and the system is making progress.
+//   - blockedExternal is the number of BLOCKED tasks parked on an externally
+//     notified wake source (host-FD readiness, netstack delivery). When > 0,
+//     an idle scheduler is NOT a deadlock: a non-task goroutine may still
+//     complete the wait.
+//   - blockedTotal is the total number of BLOCKED tasks.
+//
+// All three are read under the lock so they form a consistent snapshot. On a
+// nil *Scheduler, Quiescent returns (false, 0, 0).
+func (s *Scheduler) Quiescent() (idle bool, blockedExternal int, blockedTotal int) {
+	if s == nil {
+		return false, 0, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.holder == 0, s.externalWaiters, len(s.blockedIDs)
+}
+
+// TryGrant attempts to hand the run token to a runnable task and reports whether
+// a task now holds it. It is intended for the kernel quiescence poller: when the
+// scheduler is idle (holder == 0) it re-polls all BLOCKED tasks' wake channels,
+// so an asynchronous wake (delivered by a non-task goroutine after the last
+// handoff left the scheduler idle) is picked up and the corresponding task is
+// granted the token.
+//
+// If a task already holds the token (holder != 0), TryGrant does nothing and
+// returns false — the system is already making progress and the poller should
+// stay out of the way.
+//
+// TryGrant routes through grantNextLocked, so it also drives the onQuiesce
+// virtual-timer advancement path exactly as a Release/Park would. It returns
+// true iff a task holds the token afterwards.
+//
+// Returns false on a nil *Scheduler.
+func (s *Scheduler) TryGrant() bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.deadlocked
+	if s.holder != 0 {
+		return false
+	}
+	s.grantNextLocked()
+	return s.holder != 0
 }
 
 // Register adds a task with the given id to the scheduler's registry and
@@ -297,6 +356,13 @@ func (s *Scheduler) Unregister(id uint64) {
 		s.removeRunQueue(id)
 	case statusBlocked:
 		s.removeBlockedIDs(id)
+		if st.external {
+			// Keep the external-waiter accounting balanced: this task parked
+			// as an external waiter and is now being removed without ever
+			// being granted (which would otherwise have done the decrement).
+			s.externalWaiters--
+			st.external = false
+		}
 	case statusRunning:
 		s.holder = 0
 	}
@@ -409,13 +475,22 @@ func (s *Scheduler) Release(id uint64) {
 // is immediately runnable and the scheduler may select it on the very next
 // handoff — no signal is lost.
 //
+// external must be true iff at least one of the wake channels can only be
+// signalled by a NON-task goroutine (host-FD readiness via pkg/fdnotifier,
+// netstack delivery, etc.). The scheduler tracks the number of such waiters
+// (see externalWaiters) so the kernel poller can distinguish "blocked on
+// outstanding external I/O" (NOT a deadlock) from "blocked with nothing left to
+// wake us" (a structural deadlock). When in doubt, callers should pass true:
+// over-counting external waiters only causes the poller to wait longer (safe),
+// whereas under-counting could declare a false deadlock.
+//
 // Park is a no-op on a nil *Scheduler.
 //
 // Preconditions:
 //   - The calling goroutine holds the run token.
 //   - All channels in wake must be buffered with capacity ≥ 1.
 //   - The task must be in the RUNNING state.
-func (s *Scheduler) Park(id uint64, wake []<-chan struct{}) {
+func (s *Scheduler) Park(id uint64, wake []<-chan struct{}, external bool) {
 	if s == nil {
 		return
 	}
@@ -435,6 +510,10 @@ func (s *Scheduler) Park(id uint64, wake []<-chan struct{}) {
 
 	st.status = statusBlocked
 	st.wakeChans = wakeCopy
+	st.external = external
+	if external {
+		s.externalWaiters++
+	}
 	s.holder = 0
 	s.insertBlockedIDs(id)
 
@@ -480,10 +559,13 @@ func (s *Scheduler) Park(id uint64, wake []<-chan struct{}) {
 // virtual time so a timer fired and a wake channel is now ready), grantNextLocked
 // re-evaluates the runnable set and tries again — but only once to avoid
 // infinite loops if onQuiesce is buggy (returning true without making progress).
-// If onQuiesce returns false (no pending timer → deterministic deadlock), or if
-// the set is still empty after a successful onQuiesce call, the scheduler sets
-// s.deadlocked = true and leaves holder == 0. The last releaser's call returns
-// normally; callers can detect this via Deadlocked().
+// If onQuiesce returns false (no pending virtual timer), or if the set is still
+// empty after a successful onQuiesce call, grantNextLocked simply leaves
+// holder == 0 and returns idle. It does NOT declare a deadlock: a parked task
+// may still be waiting on an external (non-task) wake source (see
+// externalWaiters), which no virtual timer represents. The deadlock decision is
+// structural and is made elsewhere (the kernel quiescence poller, via
+// Quiescent): deadlock iff idle ∧ no pending timer ∧ externalWaiters == 0.
 //
 // # Lost-wakeup argument
 //
@@ -503,10 +585,6 @@ func (s *Scheduler) Park(id uint64, wake []<-chan struct{}) {
 //
 // +checklocks:s.mu
 func (s *Scheduler) grantNextLocked() {
-	if s.deadlocked {
-		return
-	}
-
 	// Build the combined sorted runnable candidate list.
 	// We enumerate YIELDED (runQueue) and BLOCKED-with-ready-wake (blockedIDs)
 	// in a single merge pass, since both are sorted ascending. We allocate a
@@ -534,8 +612,12 @@ func (s *Scheduler) grantNextLocked() {
 			candidates = s.collectCandidates(candidates[:0])
 		}
 		if len(candidates) == 0 {
-			// Still no runnable task — deterministic deadlock.
-			s.deadlocked = true
+			// Still no runnable task. Leave the scheduler idle (holder == 0)
+			// and return. This is NOT latched as a terminal deadlock: a parked
+			// task may be waiting on an external (non-task) wake source that no
+			// virtual timer represents. The kernel poller makes the structural
+			// deadlock decision (idle ∧ no timer ∧ externalWaiters == 0) and
+			// re-polls via TryGrant when an async wake lands.
 			return
 		}
 	}
@@ -569,6 +651,12 @@ func (s *Scheduler) grantNextLocked() {
 	case statusBlocked:
 		s.removeBlockedIDs(nextID)
 		st.wakeChans = nil
+		if st.external {
+			// This external waiter is now RUNNING; balance the accounting that
+			// Park performed when it parked with external == true.
+			s.externalWaiters--
+			st.external = false
+		}
 	}
 	st.status = statusRunning
 

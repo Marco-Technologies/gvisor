@@ -79,9 +79,24 @@
 // the onQuiesce callback (supplied at construction). onQuiesce is expected to
 // advance virtual time to the next pending timer deadline, fire the timer
 // (making one wake channel ready), and return true. If no timer is pending it
-// returns false, indicating a deterministic deadlock. The scheduler sets
-// [Scheduler.Deadlocked] = true and leaves holder == 0; the caller can detect
-// this condition and terminate the simulation.
+// returns false; the scheduler then simply leaves holder == 0 and returns idle.
+//
+// The scheduler itself NEVER declares a deadlock. Doing so from "idle + no
+// timer" alone would be unsound: a task may have parked waiting on an EXTERNAL
+// (non-task) wake source — host-FD readiness via pkg/fdnotifier, or netstack
+// delivery — that no virtual timer represents, and which a non-task goroutine
+// could still complete. Such a task is reported via [Scheduler.Park]'s external
+// argument and counted in externalWaiters.
+//
+// The deadlock decision is therefore made by the caller (the kernel quiescence
+// poller) and is purely STRUCTURAL: it declares a deadlock iff the scheduler is
+// idle AND there are BLOCKED tasks AND none of them is an external waiter AND no
+// virtual timer can advance time (onQuiesce returns false). The caller inspects
+// this via [Scheduler.Quiescent] and re-polls landed async wakes via
+// [Scheduler.TryGrant]. Because the decision depends only on deterministic
+// facts (the runnable set, the external-waiter count, and the timer set) and
+// never on wall-clock time, the complete-vs-deadlock outcome is a deterministic
+// function of the seed and workload.
 //
 // # Nil-receiver disabled mode
 //
@@ -126,8 +141,9 @@
 //	// At a yield point (e.g. across platform.Switch):
 //	sched.Release(taskID)
 //	sched.Acquire(taskID)
-//	// Before blocking on a kernel primitive:
-//	sched.Park(taskID, []<-chan struct{}{wakeC, interruptC, timerC})
+//	// Before blocking on a kernel primitive (external=true iff a non-task
+//	// goroutine — host FD / netstack — can deliver the wake):
+//	sched.Park(taskID, []<-chan struct{}{wakeC, interruptC, timerC}, external)
 //	// Park returns when the scheduler grants the token and a wake channel
 //	// is ready. Drain in fixed priority order:
 //	select {

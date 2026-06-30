@@ -481,6 +481,12 @@ type Kernel struct {
 	// (analogous to det in Timekeeper). Its onQuiesce callback advances the
 	// virtual timeline (k.timekeeper.det) to the next deadline.
 	detSched *detsched.Scheduler `state:"nosave"`
+
+	// detPollerStop is closed by Release to terminate the deterministic
+	// quiescence poller goroutine (see runDetQuiescencePoller) cleanly on kernel
+	// shutdown. It is created in SetDeterministic and is nil in non-deterministic
+	// mode. Not saved.
+	detPollerStop chan struct{} `state:"nosave"`
 }
 
 // InitKernelArgs holds arguments to Init.
@@ -1497,19 +1503,12 @@ func (k *Kernel) Start() error {
 		log.Infof("DetVisor: GOMAXPROCS set to 1 (deterministic mode defense-in-depth)")
 	}
 	if k.detSched != nil {
-		// Start a lightweight goroutine that detects deterministic deadlock:
-		// all tasks blocked, no timers pending, onQuiesce returned false.
-		// In this state grantNextLocked has set detSched.Deadlocked() = true and
-		// all task goroutines are sleeping in Park forever. The monitor goroutine
-		// polls Deadlocked() with a short sleep (only executes when the system is
-		// fully quiescent, so a 1 ms sleep is negligible) and kills the sandbox
-		// with a descriptive log message.
-		//
-		// Polling interval is 1 ms. This is acceptable because:
-		//   (a) In GOMAXPROCS=1 mode the monitor goroutine only runs when no task
-		//       goroutine is running (i.e. when deadlock has already occurred).
-		//   (b) Deadlock is a terminal state — the sandbox exits immediately.
-		go k.runDetDeadlockMonitor()
+		// Start the deterministic quiescence poller. It functionally resumes
+		// tasks woken asynchronously by non-task goroutines (re-polling wake
+		// channels via TryGrant), and declares a structural deadlock only when
+		// the scheduler is idle with no pending timer and no outstanding
+		// external waiter. See runDetQuiescencePoller for the full contract.
+		go k.runDetQuiescencePoller()
 	}
 	// If k was created by LoadKernelFrom, timers were stopped during
 	// Kernel.SaveTo and need to be resumed. If k was created by NewKernel,
@@ -2004,6 +2003,7 @@ func (k *Kernel) SetDeterministic(seed uint64) {
 	}
 
 	k.detSched = detsched.NewScheduler(seed, onQuiesce)
+	k.detPollerStop = make(chan struct{})
 	// GOMAXPROCS(1) is set in Start() rather than here to avoid reducing
 	// parallelism during Kernel construction and in unit tests that call
 	// SetDeterministic without starting the kernel.
@@ -2027,32 +2027,145 @@ func (k *Kernel) DetSched() *detsched.Scheduler {
 // collide with application exit codes.
 const exitCodeDetDeadlock = 86
 
-// runDetDeadlockMonitor polls the deterministic scheduler for deadlock and
-// terminates the process when detected. It runs as a background goroutine only
-// in deterministic mode.
+// detPollInterval is the real-time period between quiescence-poller ticks. It
+// is intentionally short so async wakes are functionally resumed promptly, and
+// it is cheap because each tick does near-zero work while a task is running
+// (see runDetQuiescencePoller). This interval NEVER affects whether a correct
+// program completes or whether a deadlock is declared — it only bounds the
+// latency of noticing an already-decided structural condition.
+const detPollInterval = 250 * time.Microsecond
+
+// detStuckWarn is the real-time threshold after which the poller logs a SINGLE
+// labeled backstop warning when the scheduler has been idle with outstanding
+// external waiters and made no progress. This is NOT part of the determinism
+// contract and never changes a program's outcome; it exists only to surface a
+// likely missed async-wake source (a DetVisor bug) instead of hanging silently.
+const detStuckWarn = 60 * time.Second
+
+// runDetQuiescencePoller is the deterministic-mode background goroutine that
+// (a) functionally resumes tasks woken by non-task goroutines and (b) declares
+// a SOUND, STRUCTURAL deadlock. It runs only when k.detSched != nil and exits
+// cleanly when k.detPollerStop is closed by Release.
 //
-// Deadlock in this context means: all registered tasks are BLOCKED, no wake
-// channel is ready (no timer is pending), and the onQuiesce callback returned
-// false — i.e., there is no pending virtual-time deadline that can unblock
-// anyone. Once the scheduler is in this terminal state, grantNextLocked is a
-// no-op, so task goroutines sleeping in Park will never be granted the token.
+// # Why a poller is needed
 //
-// We use os.Exit rather than k.Kill because Kill sends signals to tasks,
-// which can only be processed when a task goroutine runs — but in a deadlocked
-// scheduler, task goroutines can never acquire the token to run. os.Exit is
-// the only reliable way to terminate the sandbox in this state.
-func (k *Kernel) runDetDeadlockMonitor() {
+// A parked task blocks on its detsched resume channel, not on its wake channel.
+// When the scheduler goes idle (no runnable task, no pending virtual timer), an
+// asynchronous wake delivered later by a non-task goroutine (host-FD readiness
+// via pkg/fdnotifier, netstack delivery) lands in a buffered wake channel but
+// triggers no scheduler handoff on its own. The poller re-polls via TryGrant so
+// such a wake makes the corresponding task runnable and resumes execution.
+//
+// # The structural deadlock decision (sound; never time-based)
+//
+// The poller declares a deadlock ONLY when all of the following hold:
+//   - the scheduler is idle (no task holds the token), AND
+//   - there is at least one BLOCKED task (blockedTotal > 0), AND
+//   - no BLOCKED task is waiting on an external source (blockedExternal == 0), AND
+//   - TryGrant makes no progress — which, via grantNextLocked → onQuiesce, also
+//     means no pending virtual timer can advance time to wake anyone.
+//
+// Each of these is a deterministic fact about what the guest is blocked on; the
+// OUTCOME depends only on those facts (externalWaiters, the runnable set, the
+// timer set), never on wall-clock time or host load. The poll interval and the
+// backstop below are real time, but they only affect detection LATENCY — they
+// can never turn a completing program into a deadlock or vice versa. A task
+// blocked on a source an external goroutine could still complete is NOT a
+// deadlock, exactly as on Linux.
+//
+// We use os.Exit rather than k.Kill because Kill sends signals to tasks, which
+// can only be processed when a task goroutine runs — but in a genuine deadlock
+// no task can ever acquire the token. os.Exit is the only reliable exit.
+//
+// # Labeled backstop (NOT determinism)
+//
+// If the scheduler stays idle with blockedExternal > 0 and makes no progress
+// for detStuckWarn of real time, the poller logs ONE warning and keeps waiting
+// (it does NOT exit). This is a debugging aid for a missed async-wake source
+// (an under-decrement/overcount bug), not a determinism mechanism: a correct
+// program with outstanding external I/O will be resumed by its external wake
+// and never hit this path.
+func (k *Kernel) runDetQuiescencePoller() {
+	// lastSteps tracks scheduler progress without consulting wall time for the
+	// decision: it is the DecisionDigest step count, a deterministic monotonic
+	// counter of token grants. The backstop's elapsed-time tracking resets
+	// whenever steps advances (i.e. whenever any progress is made).
+	_, lastSteps := k.detSched.DecisionDigest()
+	stuckSince := time.Time{}
+	warned := false
+
 	for {
-		time.Sleep(time.Millisecond)
-		if k.detSched.Deadlocked() {
-			// The scheduler is in a terminal state: all tasks are BLOCKED,
-			// no wake channels are ready, and onQuiesce returned false. Task
-			// goroutines are sleeping in Park forever and cannot be signaled
-			// via k.Kill() (Kill sends signals, but tasks can never acquire
-			// the token to process them). os.Exit is the only way out.
+		select {
+		case <-k.detPollerStop:
+			return
+		default:
+		}
+		time.Sleep(detPollInterval)
+
+		idle, blockedExternal, blockedTotal := k.detSched.Quiescent()
+		if !idle || blockedTotal == 0 {
+			// A task is running (progress) or there is nothing blocked: nothing
+			// for the poller to do. Reset backstop bookkeeping. This is the
+			// common case and costs essentially nothing.
+			stuckSince = time.Time{}
+			warned = false
+			_, lastSteps = k.detSched.DecisionDigest()
+			continue
+		}
+
+		// The scheduler is idle with blocked tasks. Re-poll wake channels: an
+		// async wake from a non-task goroutine may have landed since the last
+		// handoff. TryGrant also drives onQuiesce, so it advances virtual time
+		// if a timer is pending.
+		if k.detSched.TryGrant() {
+			// Progress: a task was granted the token. Reset backstop state.
+			stuckSince = time.Time{}
+			warned = false
+			_, lastSteps = k.detSched.DecisionDigest()
+			continue
+		}
+
+		// Still idle after re-polling and after any onQuiesce timer advancement.
+		// Re-read the structural state under the lock so the deadlock decision
+		// reflects the post-TryGrant snapshot: a task goroutine could have parked
+		// a NEW external waiter (or started running) between our first Quiescent
+		// read and TryGrant. Re-reading here keeps the decision sound — we never
+		// exit while any external waiter exists or a task is running.
+		idle, blockedExternal, blockedTotal = k.detSched.Quiescent()
+		if !idle || blockedTotal == 0 {
+			stuckSince = time.Time{}
+			warned = false
+			_, lastSteps = k.detSched.DecisionDigest()
+			continue
+		}
+		if blockedExternal == 0 {
+			// STRUCTURAL DEADLOCK: idle, blocked tasks exist, none is waiting on
+			// an external source, and neither a re-poll nor onQuiesce (no pending
+			// timer) can make anyone runnable. No goroutine — task or otherwise —
+			// can ever wake these tasks. This decision is purely structural.
 			d, s := k.detSched.DecisionDigest()
-			log.Warningf("DetVisor: DETERMINISTIC-DEADLOCK digest=0x%016x steps=%d — all tasks blocked, no pending timer", d, s)
+			log.Warningf("DetVisor: DETERMINISTIC-DEADLOCK digest=0x%016x steps=%d — all tasks blocked, no timer, no outstanding external I/O", d, s)
 			os.Exit(exitCodeDetDeadlock)
+		}
+
+		// Idle with outstanding external waiters: NOT a deadlock — a non-task
+		// goroutine may still complete the wait. Track real-time stuckness only
+		// for the labeled backstop warning (never an exit).
+		_, steps := k.detSched.DecisionDigest()
+		if steps != lastSteps {
+			// Some progress happened between ticks; reset the timer.
+			lastSteps = steps
+			stuckSince = time.Time{}
+			warned = false
+			continue
+		}
+		if stuckSince.IsZero() {
+			stuckSince = time.Now()
+			continue
+		}
+		if !warned && time.Since(stuckSince) >= detStuckWarn {
+			log.Warningf("DetVisor: WARNING possibly stuck %v with %d external waiters — may indicate a missed async-wake source (bug), not a deadlock", detStuckWarn, blockedExternal)
+			warned = true
 		}
 	}
 }
@@ -2392,6 +2505,13 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 // Precondition: This should only be called after the kernel is fully
 // initialized, e.g. after k.Start() has been called.
 func (k *Kernel) Release() {
+	// Stop the deterministic quiescence poller (if running) before tearing down
+	// kernel state it observes. Closing the channel is safe to do exactly once;
+	// Release is the single teardown path.
+	if k.detPollerStop != nil {
+		close(k.detPollerStop)
+		k.detPollerStop = nil
+	}
 	ctx := k.SupervisorContext()
 	k.releaseCgroupMounts(ctx)
 	k.hostMount.DecRef(ctx)

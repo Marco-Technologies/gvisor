@@ -1106,6 +1106,15 @@ func (f *fileDescription) Readiness(mask waiter.EventMask) waiter.EventMask {
 	return fdnotifier.NonBlockingPoll(int32(f.inode.hostFD), mask)
 }
 
+// ExternallyNotified implements the deterministic scheduler's external-waiter
+// predicate: a host-backed file's readiness is delivered by the pkg/fdnotifier
+// epoll goroutine (a non-task goroutine), so a task blocked on it is waiting on
+// outstanding external I/O, not deadlocked. Used only in DetVisor deterministic
+// mode; ignored otherwise.
+func (f *fileDescription) ExternallyNotified() bool {
+	return true
+}
+
 // Epollable implements FileDescriptionImpl.Epollable.
 func (f *fileDescription) Epollable() bool {
 	return f.inode.epollable

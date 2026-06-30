@@ -615,6 +615,20 @@ type Task struct {
 	// TaskSet.mu lock acquisition in the hot block() path.
 	detSchedTID uint64 `state:"nosave"`
 
+	// blockExternal is a transient flag set by BlockOn / BlockWithTimeoutOn
+	// (the only block entry points that receive a waiter.Waitable, where
+	// external-ness is knowable) immediately before they call the generic
+	// blocking path, and consumed (read and reset) by block(). When true, the
+	// task is about to park waiting on an externally-notified source (host-FD
+	// readiness, netstack delivery) — block() forwards it to detSched.Park so
+	// the scheduler counts it as an external waiter.
+	//
+	// blockExternal is exclusive to the task goroutine (set and read only on it,
+	// between a BlockOn-family call and the block() it drives), so it needs no
+	// synchronization. It is meaningful only in deterministic mode; in non-det
+	// mode block() ignores it.
+	blockExternal bool `state:"nosave"`
+
 	// schedWakeCh is a buffered(1) channel used to signal the deterministic
 	// scheduler that this task is runnable again after a TaskStop (vforkStop,
 	// group-stop, ptrace-stop, etc.). In det mode, doStop() Parks on this

@@ -417,8 +417,10 @@ func TestDetSchedCreatedBySetDeterministic(t *testing.T) {
 	if !sched.Enabled() {
 		t.Fatal("DetSched().Enabled() must be true after SetDeterministic")
 	}
-	if sched.Deadlocked() {
-		t.Fatal("fresh scheduler must not report Deadlocked()")
+	// A fresh scheduler with no tasks is idle with nothing blocked — not a
+	// deadlock condition.
+	if idle, ext, tot := sched.Quiescent(); !idle || ext != 0 || tot != 0 {
+		t.Fatalf("fresh scheduler Quiescent() = (%v, %d, %d), want (true, 0, 0)", idle, ext, tot)
 	}
 }
 
@@ -497,16 +499,18 @@ func TestDetSchedOnQuiesceAdvancesTimeline(t *testing.T) {
 	}
 }
 
-// TestDetSchedDeadlockDetection verifies that the scheduler's Deadlocked()
-// flag is set when no runnable tasks exist and onQuiesce returns false. This
+// TestDetSchedStructuralDeadlock verifies the NEW structural deadlock semantics:
+// when the sole task parks (external=false) with no wake channel and onQuiesce
+// returns false (no virtual timer), the scheduler goes idle with a blocked task
+// and zero external waiters — exactly the structural-deadlock condition the
+// kernel poller checks — and the scheduler does NOT latch a terminal state. This
 // uses the detsched package directly (via k.DetSched()) without a full kernel.
-func TestDetSchedDeadlockDetection(t *testing.T) {
+func TestDetSchedStructuralDeadlock(t *testing.T) {
 	k := &Kernel{} // no timekeeper; onQuiesce will return false
 
-	// Install SetDeterministic with a nil VirtualTimeline (no timer pending).
-	// The Kernel.timekeeper is nil, so k.timekeeper is nil in the onQuiesce
-	// closure, which returns false — exactly the deterministic-deadlock
-	// condition.
+	// SetDeterministic with a nil VirtualTimeline (no timer pending): the
+	// onQuiesce closure sees k.timekeeper == nil and returns false — the
+	// no-pending-timer condition.
 	k.SetDeterministic(0)
 
 	sched := k.DetSched()
@@ -514,41 +518,71 @@ func TestDetSchedDeadlockDetection(t *testing.T) {
 		t.Fatal("sched must be non-nil")
 	}
 
-	// Register one task and have it Acquire the token, then Park with no wake
-	// channels. Since there are no ready wake channels and onQuiesce returns
-	// false (no virtual timeline), the scheduler must mark itself deadlocked.
-	// grantNextLocked sets deadlocked = true synchronously before returning.
-	//
-	// The goroutine sequence:
-	//   1. Acquire — gets the token (Register pre-granted it via grantNextLocked)
-	//   2. Park(nil) — releases token, calls grantNextLocked which finds no
-	//      runnable tasks, calls onQuiesce (returns false), sets deadlocked=true,
-	//      returns. The goroutine then blocks in <-ch forever.
 	const testID = uint64(1)
 	sched.Register(testID)
 	go func() {
-		// Acquire transitions YIELDED→RUNNING. Register already pre-granted
-		// the token (grantNextLocked in Register sets holder=testID), so
-		// Acquire returns immediately via the fast path.
+		// Acquire returns immediately (Register pre-granted the token via
+		// grantNextLocked). Park with an empty, non-external wake set — nothing
+		// can ever wake this task. grantNextLocked finds no candidate, calls
+		// onQuiesce (false), and leaves the scheduler idle. The goroutine then
+		// blocks forever (leaks; acceptable in tests).
 		sched.Acquire(testID)
-		// Park with an empty wake set — nothing can ever wake this task.
-		// grantNextLocked runs, calls onQuiesce (returns false), sets
-		// deadlocked=true. The goroutine then blocks in <-resume forever,
-		// but deadlocked is already set before it blocks.
-		sched.Park(testID, nil)
-		// Note: this goroutine leaks (blocked forever). Acceptable in tests.
+		sched.Park(testID, nil, false)
 	}()
 
-	// Poll briefly for the deadlock flag. It is set synchronously by
-	// grantNextLocked (under the scheduler lock) before Park returns or
-	// blocks. With GOMAXPROCS > 1, the goroutine may not have run yet;
-	// give it up to 100 ms.
+	// Poll briefly for the structural-deadlock condition: idle, a blocked task,
+	// and no external waiter. This is set synchronously by grantNextLocked under
+	// the lock before Park blocks the goroutine.
 	deadline := time.Now().Add(100 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if sched.Deadlocked() {
+		idle, blockedExternal, blockedTotal := sched.Quiescent()
+		if idle && blockedTotal > 0 && blockedExternal == 0 {
+			// TryGrant must make no progress (no runnable task, no timer): this
+			// is what the kernel poller relies on to declare the deadlock.
+			if sched.TryGrant() {
+				t.Error("TryGrant unexpectedly made progress in a structural deadlock")
+			}
 			return // test passed
 		}
 		time.Sleep(time.Millisecond)
 	}
-	t.Error("scheduler did not detect deadlock within 100 ms")
+	t.Error("scheduler did not reach the structural-deadlock condition within 100 ms")
+}
+
+// TestDetSchedExternalWaitNotDeadlock verifies that a task parked on an EXTERNAL
+// wake source is NOT reported as a structural deadlock even when the scheduler
+// is idle with no pending timer: blockedExternal > 0, so a non-task goroutine
+// could still wake it (matching Linux).
+func TestDetSchedExternalWaitNotDeadlock(t *testing.T) {
+	k := &Kernel{} // no timekeeper; onQuiesce returns false
+	k.SetDeterministic(0)
+	sched := k.DetSched()
+	if sched == nil {
+		t.Fatal("sched must be non-nil")
+	}
+
+	const testID = uint64(1)
+	sched.Register(testID)
+	go func() {
+		sched.Acquire(testID)
+		// Park with external=true and an unready wake channel: an external
+		// goroutine is responsible for the wake.
+		ch := make(chan struct{}, 1)
+		sched.Park(testID, []<-chan struct{}{ch}, true)
+	}()
+
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		idle, blockedExternal, blockedTotal := sched.Quiescent()
+		if idle && blockedTotal > 0 {
+			if blockedExternal == 0 {
+				t.Errorf("external park not counted: blockedExternal=%d, want >0", blockedExternal)
+			}
+			// Not a deadlock: the poller would treat this as "waiting on
+			// external I/O" and keep waiting, never exiting.
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Error("scheduler did not reach the idle+blocked state within 100 ms")
 }

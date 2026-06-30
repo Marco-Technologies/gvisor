@@ -338,6 +338,16 @@ func (s *Socket) EventUnregister(e *waiter.Entry) {
 	s.queue.EventUnregister(e)
 }
 
+// ExternallyNotified implements the deterministic scheduler's external-waiter
+// predicate: a hostinet socket is backed by a host socket FD registered with
+// pkg/fdnotifier, whose readiness is delivered by the (non-task) epoll
+// goroutine, so a task blocked on it is waiting on outstanding host network
+// I/O, not deadlocked. Used only in DetVisor deterministic mode; ignored
+// otherwise.
+func (s *Socket) ExternallyNotified() bool {
+	return true
+}
+
 // eventRegisterTransient is equivalent to EventRegister, but does not keep
 // events registered with fdnotifier after eventUnregisterTransient. This is
 // used when there is no reason to expect the same events to be registered
