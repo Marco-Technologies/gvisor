@@ -238,6 +238,21 @@ func (c *SyntheticClock) delTimerLocked(t *SyntheticTimer) {
 	}
 }
 
+// nextExpiration returns the earliest pending timer expiration time in this
+// clock's timer set, without firing any timers. Returns (time, true) if at
+// least one timer is pending, or (zero, false) if no timers are pending.
+//
+// Preconditions: none (acquires c.mu internally).
+func (c *SyntheticClock) nextExpiration() (Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	seg := c.timers.FirstSegment()
+	if !seg.Ok() {
+		return Time{}, false
+	}
+	return FromNanoseconds(int64(seg.Start())), true
+}
+
 type syntheticTimerSetFunctions struct{}
 
 func (syntheticTimerSetFunctions) MinKey() uint64 {

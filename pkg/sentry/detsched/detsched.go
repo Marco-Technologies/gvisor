@@ -1,0 +1,743 @@
+// Copyright 2024 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package detsched
+
+import (
+	"sort"
+
+	"gvisor.dev/gvisor/pkg/sync"
+)
+
+// taskStatus enumerates the three mutually-exclusive states a registered task
+// can be in at any given time.
+type taskStatus int
+
+const (
+	// statusRunning means the task currently holds the run token. Exactly one
+	// task is in this state at any moment.
+	statusRunning taskStatus = iota
+
+	// statusYielded means the task released the token at a preemption point
+	// (e.g. across platform.Switch or at a syscall boundary) and is waiting to
+	// be granted the token again. A YIELDED task is immediately runnable.
+	statusYielded
+
+	// statusBlocked means the task called Park and is waiting for at least one
+	// of its wake channels to become ready. A BLOCKED task is runnable only when
+	// len(wakeChans[i]) > 0 for some i.
+	statusBlocked
+)
+
+// taskState records the scheduler's knowledge of a single registered task.
+// All fields are protected by the containing Scheduler's mu field.
+type taskState struct {
+	// id is the stable opaque identifier supplied at registration.
+	id uint64
+
+	// status is the current state of the task.
+	status taskStatus
+
+	// resume is non-nil when this task's goroutine is sleeping inside Acquire
+	// or Park, waiting for the token to be handed to it. The scheduler closes
+	// the channel to wake exactly that goroutine.
+	resume chan struct{}
+
+	// wakeChans is the set of channels the task is blocked on. Non-nil only
+	// when status == statusBlocked. The scheduler polls len(wakeChans[i]) > 0
+	// NON-DESTRUCTIVELY to determine runnability — it never receives from these
+	// channels. The task drains them itself after being granted the token.
+	wakeChans []<-chan struct{}
+}
+
+// isRunnable reports whether st may be selected as the next token holder.
+// A YIELDED task is always runnable. A BLOCKED task is runnable iff at least
+// one wake channel has a pending signal (len > 0). A RUNNING task is never
+// selected (it already holds the token).
+//
+// Invariant: wake channels are buffered (size 1) so len() is stable between
+// the scheduler's decision point and the task draining the channel — the
+// signal persists until the task drains it.
+func (st *taskState) isRunnable() bool {
+	switch st.status {
+	case statusYielded:
+		return true
+	case statusBlocked:
+		for _, ch := range st.wakeChans {
+			if len(ch) > 0 {
+				return true
+			}
+		}
+		return false
+	default: // statusRunning
+		return false
+	}
+}
+
+// Scheduler is a deterministic cooperative run-token scheduler. Exactly one
+// registered task holds the run token at any given time; all others block
+// inside [Scheduler.Acquire] or [Scheduler.Park] until the token is granted
+// to them.
+//
+// # Task state machine
+//
+//	Register → YIELDED
+//	YIELDED  → RUNNING  : Acquire returns (token granted by grantNextLocked)
+//	RUNNING  → YIELDED  : Release (task stays runnable; re-queues itself)
+//	RUNNING  → BLOCKED  : Park (task releases token with a wake-set)
+//	BLOCKED  → RUNNING  : grantNextLocked selects a BLOCKED task whose
+//	                       wake-set has len > 0; Park returns
+//	RUNNING  → (gone)   : Unregister
+//
+// A nil *Scheduler is a valid "disabled" state: every method on a nil receiver
+// is a no-op or returns immediately, so callers may store *Scheduler in a field
+// and skip nil-checks at individual call sites. Use [Enabled] to distinguish
+// active and inactive cases.
+//
+// Scheduler must not be copied after first use.
+type Scheduler struct {
+	_ sync.NoCopy
+
+	// mu protects all fields below.
+	mu sync.Mutex
+
+	// tasks maps task ID → state. Protected by mu.
+	// +checklocks:mu
+	tasks map[uint64]*taskState
+
+	// runQueue holds the IDs of all YIELDED tasks (immediately runnable),
+	// sorted in ascending order. Sorting by a stable key is what makes
+	// next-task selection deterministic: the same runnable set always produces
+	// the same ordered slice regardless of insertion order or goroutine timing.
+	// Protected by mu.
+	// +checklocks:mu
+	runQueue []uint64
+
+	// blockedIDs holds the IDs of all BLOCKED tasks, sorted in ascending order.
+	// grantNextLocked scans this slice to find tasks whose wake channels are
+	// ready. Kept sorted for determinism (same blocked-set → same scan order).
+	// Protected by mu.
+	// +checklocks:mu
+	blockedIDs []uint64
+
+	// holder is the task ID currently holding the run token, or 0 if no task
+	// holds it. 0 is safe as a sentinel because task IDs are caller-supplied
+	// and must be non-zero (Register enforces this).
+	// Protected by mu.
+	// +checklocks:mu
+	holder uint64
+
+	// rng is the seeded PRNG used exclusively for next-task selection. It is
+	// advanced exactly once per token handoff, so its state is a deterministic
+	// function of the seed and the number of handoffs performed.
+	// Protected by mu.
+	// +checklocks:mu
+	rng prng
+
+	// onQuiesce is called when grantNextLocked finds no runnable task but there
+	// are BLOCKED tasks. It should advance virtual time / fire a timer so that
+	// at least one wake channel becomes ready, then return true. If no timer is
+	// pending it must return false, indicating a deterministic deadlock: the
+	// scheduler leaves holder == 0 and returns; the last releaser's call-site
+	// returns normally, and the caller can detect the quiescent-deadlock
+	// condition via Deadlocked(). May be nil (treated as "always false").
+	// Protected by mu — called with mu held; it must not re-enter the scheduler.
+	// +checklocks:mu
+	onQuiesce func() bool
+
+	// deadlocked is set to true when grantNextLocked exhausts all quiescence
+	// callbacks without finding a runnable task. It is a permanent terminal
+	// state: once set, grantNextLocked is a no-op. Protected by mu.
+	// +checklocks:mu
+	deadlocked bool
+
+	// digest is a rolling hash over the sequence of task IDs chosen by
+	// grantNextLocked. It is advanced exactly once per token grant (in
+	// grantNextLocked, after nextID is selected) using a 64-bit FNV-1a–style
+	// mix: digest = (digest ^ nextID) * fnvPrime64.
+	//
+	// The hash depends solely on the ordered grant sequence (the chosen task
+	// IDs and their order) — never on timestamps, pointers, goroutine
+	// scheduling, wall-clock time, or map iteration order. Therefore:
+	//   - Two same-seed runs with the same workload produce an identical digest.
+	//   - Any divergence in the grant stream (from nondeterminism or a code
+	//     change that alters scheduling) produces a different digest.
+	//
+	// The digest is only computed in deterministic mode (when a Scheduler is
+	// allocated). The non-deterministic code path (nil *Scheduler) is
+	// completely unchanged.
+	//
+	// NOTE: A full per-grant trace file would hook in by appending
+	// (steps, nextID) to a ring buffer or open file descriptor here, gated
+	// on a separate --det-trace flag. That is deliberately deferred to a
+	// future phase because grants are extremely frequent (one per task
+	// context switch) and the I/O cost would be significant.
+	//
+	// Protected by mu.
+	// +checklocks:mu
+	digest uint64
+
+	// steps is the total number of token grants issued. It advances in
+	// lock-step with digest and serves as a monotonic sequence number for
+	// the digest. Protected by mu.
+	// +checklocks:mu
+	steps uint64
+}
+
+// NewScheduler creates and returns a new Scheduler seeded with seed.
+//
+// onQuiesce is called (with the scheduler lock held) whenever all tasks are
+// BLOCKED and no wake channel is ready. It should advance virtual time so that
+// a timer fires (making a wake channel ready) and return true, or return false
+// if no timer is pending. A nil onQuiesce is treated as "always return false."
+//
+// Passing the same seed, the same onQuiesce behaviour, and performing the same
+// sequence of operations will always produce the same interleaving.
+func NewScheduler(seed uint64, onQuiesce func() bool) *Scheduler {
+	return &Scheduler{
+		tasks:     make(map[uint64]*taskState),
+		rng:       newPRNG(seed),
+		onQuiesce: onQuiesce,
+	}
+}
+
+// Enabled reports whether s is non-nil and therefore active. A nil *Scheduler
+// is the canonical "deterministic mode disabled" sentinel; Enabled lets callers
+// branch on that without a raw nil check.
+func (s *Scheduler) Enabled() bool {
+	return s != nil
+}
+
+// Deadlocked reports whether the scheduler has reached a terminal quiescent
+// deadlock: all tasks are BLOCKED, no wake channels are ready, and onQuiesce
+// returned false (no pending timer). In this state no further progress is
+// possible. Returns false on a nil *Scheduler.
+func (s *Scheduler) Deadlocked() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deadlocked
+}
+
+// Register adds a task with the given id to the scheduler's registry and
+// places it in the YIELDED state (immediately runnable). It must be called
+// before the task's goroutine calls Acquire.
+//
+// If no task currently holds the token, Register immediately selects the
+// initial holder via the seeded PRNG, ensuring the initial holder is a
+// deterministic function of the seed and registration order — not a race
+// among goroutines reaching Acquire.
+//
+// Preconditions:
+//   - id must be non-zero (0 is the internal "no holder" sentinel).
+//   - id must not already be registered.
+//
+// Register is a no-op on a nil *Scheduler.
+func (s *Scheduler) Register(id uint64) {
+	if s == nil {
+		return
+	}
+	if id == 0 {
+		panic("detsched: Register called with id == 0")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.tasks[id]; exists {
+		panic("detsched: Register called for already-registered id")
+	}
+	s.tasks[id] = &taskState{id: id, status: statusYielded}
+	s.insertRunQueue(id)
+
+	// If no task currently holds the token, grant it now so the initial
+	// holder is chosen by the seeded PRNG rather than by a race among
+	// goroutines reaching Acquire.
+	if s.holder == 0 {
+		s.grantNextLocked()
+	}
+}
+
+// Unregister removes the task with the given id from the scheduler. It must be
+// called after the task's goroutine has released the token and will not call
+// Acquire or Park again.
+//
+// If the unregistered task currently holds the token (status == RUNNING), the
+// scheduler immediately hands the token to the next runnable task. This handles
+// the case where a task exits inside its own goroutine before calling Release.
+//
+// Unregister is a no-op on a nil *Scheduler.
+func (s *Scheduler) Unregister(id uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st, exists := s.tasks[id]
+	if !exists {
+		return
+	}
+	delete(s.tasks, id)
+
+	switch st.status {
+	case statusYielded:
+		s.removeRunQueue(id)
+	case statusBlocked:
+		s.removeBlockedIDs(id)
+	case statusRunning:
+		s.holder = 0
+	}
+
+	// Wake any goroutine still sleeping in Acquire/Park for this task so it can
+	// observe that it is no longer registered and return.
+	if st.resume != nil {
+		close(st.resume)
+		st.resume = nil
+	}
+
+	if s.holder == 0 {
+		s.grantNextLocked()
+	}
+}
+
+// Acquire blocks until the scheduler grants the run token to the task with the
+// given id, then transitions the task from YIELDED to RUNNING and returns.
+//
+// If s is nil or the task is not registered, Acquire returns immediately.
+//
+// Preconditions:
+//   - The caller is the goroutine associated with id.
+//   - id must have been registered with Register and not yet unregistered.
+//   - The task must be in the YIELDED state (not BLOCKED).
+func (s *Scheduler) Acquire(id uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+
+	st, exists := s.tasks[id]
+	if !exists {
+		s.mu.Unlock()
+		return
+	}
+
+	// Fast path: the scheduler pre-granted the token to us (holder == id).
+	// This covers the case where grantNextLocked set holder=id before this
+	// goroutine reached Acquire (either from Register or from Release/Park of
+	// another task). Transition to RUNNING and return without blocking.
+	if s.holder == id {
+		st.status = statusRunning
+		s.mu.Unlock()
+		return
+	}
+
+	// Slow path: create a channel to sleep on. The scheduler will close it
+	// when it grants us the token.
+	ch := make(chan struct{})
+	st.resume = ch
+	s.mu.Unlock()
+
+	// Block the goroutine until the scheduler closes our channel.
+	// We must NOT hold s.mu here to avoid deadlock — grantNextLocked holds mu
+	// and then closes the channel.
+	<-ch
+	// At this point grantNextLocked has already set s.holder = id and
+	// transitioned st.status = statusRunning.
+}
+
+// Release relinquishes the run token and transitions the task from RUNNING to
+// YIELDED (immediately runnable). The scheduler then grants the token to the
+// next runnable task. The current task must call Acquire again before
+// performing any further Sentry or application work.
+//
+// Release is a no-op on a nil *Scheduler.
+//
+// Preconditions:
+//   - The calling goroutine holds the token (returned from Acquire, not yet
+//     called Release or Park).
+func (s *Scheduler) Release(id uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.holder != id {
+		// Guard against misuse; do not panic in a production path.
+		return
+	}
+
+	st, exists := s.tasks[id]
+	if !exists {
+		s.holder = 0
+		s.grantNextLocked()
+		return
+	}
+
+	// Transition: RUNNING → YIELDED.
+	st.status = statusYielded
+	s.holder = 0
+	s.insertRunQueue(id)
+	s.grantNextLocked()
+}
+
+// Park atomically: marks the task as BLOCKED with the supplied wake-set,
+// releases the run token, and blocks the calling goroutine until the scheduler
+// grants the token back to this task. When Park returns, the task is RUNNING
+// again and the caller should drain its wake channels in fixed priority order.
+//
+// The wake channels must be buffered (size ≥ 1). The scheduler detects
+// readiness NON-DESTRUCTIVELY via len(ch) > 0; it never receives from them.
+// Because the signal persists in the buffer, a wake that arrives after Park is
+// called but before the scheduler next evaluates runnability is not lost — the
+// scheduler will see len > 0 at its next decision point.
+//
+// If any wake channel is already ready (len > 0) when Park is called, the task
+// is immediately runnable and the scheduler may select it on the very next
+// handoff — no signal is lost.
+//
+// Park is a no-op on a nil *Scheduler.
+//
+// Preconditions:
+//   - The calling goroutine holds the run token.
+//   - All channels in wake must be buffered with capacity ≥ 1.
+//   - The task must be in the RUNNING state.
+func (s *Scheduler) Park(id uint64, wake []<-chan struct{}) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+
+	st, exists := s.tasks[id]
+	if !exists || s.holder != id {
+		s.mu.Unlock()
+		return
+	}
+
+	// Transition: RUNNING → BLOCKED.
+	// Make a copy of the wake slice so the caller can safely reuse/nil the
+	// original after Park returns.
+	wakeCopy := make([]<-chan struct{}, len(wake))
+	copy(wakeCopy, wake)
+
+	st.status = statusBlocked
+	st.wakeChans = wakeCopy
+	s.holder = 0
+	s.insertBlockedIDs(id)
+
+	// Prepare our resume channel BEFORE unlocking. The scheduler will close it
+	// when it grants us the token. Doing this under the lock prevents a race
+	// where grantNextLocked runs between our unlock and our assignment of ch.
+	ch := make(chan struct{})
+	st.resume = ch
+
+	// Hand off the token to the next runnable task. This may call onQuiesce if
+	// nothing is immediately runnable.
+	s.grantNextLocked()
+
+	// Release the lock before blocking; grantNextLocked holds the lock when it
+	// closes ch, so we must not hold it here.
+	s.mu.Unlock()
+
+	// Block until the scheduler selects us.
+	<-ch
+	// At this point grantNextLocked has set s.holder = id and
+	// transitioned st.status = statusRunning.
+}
+
+// grantNextLocked selects the next runnable task and grants it the token.
+//
+// # Runnable set
+//
+// The runnable set is the union of:
+//  1. All YIELDED tasks (in s.runQueue, sorted ascending by ID).
+//  2. All BLOCKED tasks with at least one wake channel where len(ch) > 0
+//     (polled NON-DESTRUCTIVELY from s.blockedIDs, sorted ascending by ID).
+//
+// Both sets are merged into a single sorted candidate slice (ascending ID),
+// and one candidate is chosen via the seeded PRNG. This means:
+//   - The same runnable set and PRNG state always select the same winner.
+//   - Selection never depends on goroutine wake timing — only on channel
+//     lengths (stable facts) and the deterministic PRNG.
+//
+// # Quiescence handling
+//
+// If the combined runnable set is empty but there are BLOCKED tasks, the
+// scheduler calls s.onQuiesce(). If onQuiesce returns true (it advanced
+// virtual time so a timer fired and a wake channel is now ready), grantNextLocked
+// re-evaluates the runnable set and tries again — but only once to avoid
+// infinite loops if onQuiesce is buggy (returning true without making progress).
+// If onQuiesce returns false (no pending timer → deterministic deadlock), or if
+// the set is still empty after a successful onQuiesce call, the scheduler sets
+// s.deadlocked = true and leaves holder == 0. The last releaser's call returns
+// normally; callers can detect this via Deadlocked().
+//
+// # Lost-wakeup argument
+//
+// Wake channels are buffered (size 1): a signal persists in the buffer after
+// being sent, regardless of whether any goroutine is currently receiving.
+// Therefore:
+//   - A wake that arrives before Park is called: len(ch) > 0 when Park marks
+//     the task BLOCKED → the task is immediately in the runnable set.
+//   - A wake that arrives after Park is called but before the next
+//     grantNextLocked: the buffer holds the signal; grantNextLocked sees
+//     len(ch) > 0 → task selected.
+//   - A wake that arrives after grantNextLocked polled but before the next
+//     handoff: the buffer holds the signal; the next grantNextLocked (from the
+//     next Release/Park/Unregister) will see it. No signal is ever lost.
+//
+// Must be called with s.mu held.
+//
+// +checklocks:s.mu
+func (s *Scheduler) grantNextLocked() {
+	if s.deadlocked {
+		return
+	}
+
+	// Build the combined sorted runnable candidate list.
+	// We enumerate YIELDED (runQueue) and BLOCKED-with-ready-wake (blockedIDs)
+	// in a single merge pass, since both are sorted ascending. We allocate a
+	// small slice on the stack for the common case.
+	var buf [16]uint64
+	candidates := buf[:0]
+	candidates = s.collectCandidates(candidates)
+
+	if len(candidates) == 0 && len(s.blockedIDs) == 0 {
+		// No tasks at all — nothing to do.
+		return
+	}
+
+	if len(candidates) == 0 {
+		// All tasks are BLOCKED with no ready wake channels. Call onQuiesce to
+		// attempt virtual-time advancement. We call it at most once to avoid
+		// infinite loops.
+		advanced := false
+		if s.onQuiesce != nil {
+			advanced = s.onQuiesce()
+		}
+		if advanced {
+			// Re-evaluate: onQuiesce fired a timer, so some wake channel may
+			// now be ready. Rebuild the candidate list.
+			candidates = s.collectCandidates(candidates[:0])
+		}
+		if len(candidates) == 0 {
+			// Still no runnable task — deterministic deadlock.
+			s.deadlocked = true
+			return
+		}
+	}
+
+	// Pick a winner via the seeded PRNG. Because candidates is sorted ascending
+	// by ID and the PRNG is a pure function of its state, the same runnable set
+	// and PRNG state always select the same winner.
+	idx := s.rng.Intn(len(candidates))
+	nextID := candidates[idx]
+	s.holder = nextID
+
+	// Update the determinism digest. This is a 64-bit FNV-1a–style rolling
+	// hash that folds nextID into the running digest: each step XORs in the
+	// chosen task ID then multiplies by the 64-bit FNV prime. The mix is
+	// two arithmetic ops (XOR + multiply) with no allocation and no branching,
+	// keeping the hot-path cost negligible.
+	//
+	// The result depends only on the ordered sequence of chosen task IDs
+	// (and on the initial seed via the PRNG, which determines which IDs are
+	// chosen). It does NOT depend on timestamps, pointers, goroutine wake
+	// ordering, or map iteration — so identical runs produce identical digests.
+	s.steps++
+	s.digest = (s.digest ^ nextID) * 0x100000001b3 // 64-bit FNV-1a prime
+
+	st := s.tasks[nextID]
+
+	// Transition the winner to RUNNING and remove it from whichever set it was in.
+	switch st.status {
+	case statusYielded:
+		s.removeRunQueue(nextID)
+	case statusBlocked:
+		s.removeBlockedIDs(nextID)
+		st.wakeChans = nil
+	}
+	st.status = statusRunning
+
+	// Wake the goroutine sleeping in Acquire or Park, if any. If resume is nil,
+	// the task will see s.holder == id when it calls Acquire and return without
+	// blocking (pre-grant fast path).
+	if st.resume != nil {
+		ch := st.resume
+		st.resume = nil
+		close(ch) // Unblocks the goroutine sleeping in Acquire or Park.
+	}
+}
+
+// collectCandidates appends to dst the IDs of all currently runnable tasks
+// (YIELDED tasks ∪ BLOCKED tasks with len(wakeCh) > 0), in ascending ID order,
+// and returns the result. dst must initially be sorted ascending (or empty).
+//
+// The merge is O(Y + B) where Y = len(runQueue) and B = len(blockedIDs).
+//
+// +checklocks:s.mu
+func (s *Scheduler) collectCandidates(dst []uint64) []uint64 {
+	yi := 0 // index into s.runQueue (YIELDED tasks)
+	bi := 0 // index into s.blockedIDs (BLOCKED tasks)
+
+	for yi < len(s.runQueue) || bi < len(s.blockedIDs) {
+		// Determine the smaller ID from each frontier.
+		yID := uint64(0)
+		bID := uint64(0)
+		if yi < len(s.runQueue) {
+			yID = s.runQueue[yi]
+		}
+		if bi < len(s.blockedIDs) {
+			bID = s.blockedIDs[bi]
+		}
+
+		pickY := yID != 0 && (bID == 0 || yID <= bID)
+		pickB := bID != 0 && (yID == 0 || bID < yID)
+
+		if pickY {
+			dst = append(dst, yID)
+			yi++
+		} else if pickB {
+			// Only include BLOCKED task if it has a ready wake channel.
+			st := s.tasks[bID]
+			if st != nil && st.isRunnable() {
+				dst = append(dst, bID)
+			}
+			bi++
+		}
+	}
+	return dst
+}
+
+// insertRunQueue inserts id into s.runQueue maintaining sorted ascending order.
+//
+// +checklocks:s.mu
+func (s *Scheduler) insertRunQueue(id uint64) {
+	pos := sort.Search(len(s.runQueue), func(i int) bool {
+		return s.runQueue[i] >= id
+	})
+	s.runQueue = append(s.runQueue, 0)
+	copy(s.runQueue[pos+1:], s.runQueue[pos:])
+	s.runQueue[pos] = id
+}
+
+// removeRunQueue removes id from s.runQueue. If id is not present, it is a
+// no-op.
+//
+// +checklocks:s.mu
+func (s *Scheduler) removeRunQueue(id uint64) {
+	pos := sort.Search(len(s.runQueue), func(i int) bool {
+		return s.runQueue[i] >= id
+	})
+	if pos >= len(s.runQueue) || s.runQueue[pos] != id {
+		return
+	}
+	s.runQueue = append(s.runQueue[:pos], s.runQueue[pos+1:]...)
+}
+
+// insertBlockedIDs inserts id into s.blockedIDs maintaining sorted ascending
+// order.
+//
+// +checklocks:s.mu
+func (s *Scheduler) insertBlockedIDs(id uint64) {
+	pos := sort.Search(len(s.blockedIDs), func(i int) bool {
+		return s.blockedIDs[i] >= id
+	})
+	s.blockedIDs = append(s.blockedIDs, 0)
+	copy(s.blockedIDs[pos+1:], s.blockedIDs[pos:])
+	s.blockedIDs[pos] = id
+}
+
+// removeBlockedIDs removes id from s.blockedIDs. If id is not present, it is
+// a no-op.
+//
+// +checklocks:s.mu
+func (s *Scheduler) removeBlockedIDs(id uint64) {
+	pos := sort.Search(len(s.blockedIDs), func(i int) bool {
+		return s.blockedIDs[i] >= id
+	})
+	if pos >= len(s.blockedIDs) || s.blockedIDs[pos] != id {
+		return
+	}
+	s.blockedIDs = append(s.blockedIDs[:pos], s.blockedIDs[pos+1:]...)
+}
+
+// RunQueueSnapshot returns a copy of the current YIELDED task IDs in sorted
+// order. It is intended for testing and debugging only.
+func (s *Scheduler) RunQueueSnapshot() []uint64 {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]uint64, len(s.runQueue))
+	copy(out, s.runQueue)
+	return out
+}
+
+// BlockedSnapshot returns a copy of the current BLOCKED task IDs in sorted
+// order. It is intended for testing and debugging only.
+func (s *Scheduler) BlockedSnapshot() []uint64 {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]uint64, len(s.blockedIDs))
+	copy(out, s.blockedIDs)
+	return out
+}
+
+// Holder returns the task ID that currently holds the run token, or 0 if no
+// task holds it. It is intended for testing and debugging only.
+func (s *Scheduler) Holder() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.holder
+}
+
+// DecisionDigest returns the current determinism digest and step count.
+//
+// The digest is a rolling hash over the complete sequence of task IDs chosen
+// by grantNextLocked since the scheduler was created. It is updated exactly
+// once per token grant using a 64-bit FNV-1a–style mix:
+//
+//	digest = (digest ^ chosenTaskID) * 0x100000001b3
+//
+// Two same-seed runs that produce the identical grant sequence will have the
+// same (digest, steps) pair at every point in time. Any divergence — whether
+// from nondeterminism, a code change, or a different seed — will produce a
+// different digest (with high probability, given the avalanche properties of
+// the mix function).
+//
+// The digest depends only on the ordered sequence of chosen task IDs; it is
+// never influenced by wall-clock time, pointer values, goroutine scheduling,
+// or map iteration order.
+//
+// On a nil *Scheduler (deterministic mode disabled), DecisionDigest returns
+// (0, 0). This allows callers to invoke it unconditionally on k.DetSched()
+// without a nil check.
+func (s *Scheduler) DecisionDigest() (digest uint64, steps uint64) {
+	if s == nil {
+		return 0, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.digest, s.steps
+}
