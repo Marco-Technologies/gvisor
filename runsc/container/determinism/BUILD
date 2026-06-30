@@ -8,7 +8,11 @@ package(
 go_test(
     name = "determinism_test",
     size = "medium",
-    srcs = ["determinism_test.go"],
+    srcs = [
+        "determinism_test.go",
+        "socket_deadlock_test.go",
+        "tcp_loopback_reproducible_test.go",
+    ],
     # The test re-execs runsc to create/start the sandbox. It uses the default
     # systrap platform (no KVM required), so no requires-kvm tag is needed.
     data = [
