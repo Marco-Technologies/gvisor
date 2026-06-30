@@ -53,22 +53,50 @@ type Config struct {
 
 	// Deterministic enables --deterministic mode when true.
 	Deterministic bool
+
+	// Debug enables runsc's --debug flag so that Infof log lines (including the
+	// determinism digest line) are emitted to the debug-log destination.
+	Debug bool
+
+	// DebugLog is the path passed to runsc --debug-log. If it ends with '/'
+	// runsc treats it as a directory and creates timestamped log files inside.
+	// Leave empty to suppress debug logging.
+	DebugLog string
+
+	// Privileged controls whether --rootless is omitted and --network=sandbox
+	// is used instead of --network=none. Multi-container sandboxes with the
+	// shared in-sandbox netstack require privileged runsc (root).
+	Privileged bool
 }
 
 // globalFlags returns the runsc global flags that must precede any subcommand.
 // These flags are identical for every invocation in the session.
 func (c *Config) globalFlags() []string {
-	flags := []string{
-		"--rootless",
-		"--network=none",
-		"--ignore-cgroups",
+	var flags []string
+	if c.Privileged {
+		// Privileged (root) mode: use the in-sandbox netstack so all services
+		// share a single deterministic network stack. --rootless is omitted
+		// because --rootless does not support --network=sandbox or the
+		// multi-container create/start protocol.
+		flags = append(flags, "--network=sandbox")
+	} else {
+		// Rootless mode: no shared netstack; services are isolated from each other
+		// at the network layer. Suitable for single-service specs.
+		flags = append(flags, "--rootless", "--network=none")
 	}
+	flags = append(flags, "--ignore-cgroups")
 	if c.RootDir != "" {
 		flags = append(flags, "--root="+c.RootDir)
 	}
 	if c.Deterministic {
 		flags = append(flags, "--deterministic")
 		flags = append(flags, fmt.Sprintf("--seed=%d", c.Seed))
+	}
+	if c.Debug {
+		flags = append(flags, "--debug")
+	}
+	if c.DebugLog != "" {
+		flags = append(flags, "--debug-log="+c.DebugLog)
 	}
 	return flags
 }
@@ -91,6 +119,14 @@ func (c *Config) Start(containerID string) error {
 		return fmt.Errorf("runsc start %q: %w", containerID, err)
 	}
 	return nil
+}
+
+// StartArgs returns the full argv slice (without the binary name) that would
+// be passed to runsc to start containerID. This lets callers construct their
+// own exec.Cmd when they need to redirect stdout (e.g. for verify's stdout
+// capture). The binary path is available via c.RunscPath.
+func (c *Config) StartArgs(containerID string) []string {
+	return append(c.globalFlags(), "start", containerID)
 }
 
 // Delete force-deletes a container. It is safe to call even if the container

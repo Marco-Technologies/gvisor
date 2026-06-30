@@ -36,16 +36,23 @@ import (
 const usageText = `detvisor-compose — multi-container deterministic gVisor orchestrator
 
 Usage:
-  detvisor-compose up   -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR]
-  detvisor-compose down -f <spec.json> --workdir DIR [--runsc PATH]
+  detvisor-compose up     -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR]
+  detvisor-compose down   -f <spec.json> --workdir DIR [--runsc PATH]
+  detvisor-compose verify -f <spec.json> [--runs N] [--seed S] [--runsc PATH] [--privileged]
 
 Commands:
-  up    Build OCI bundles from Docker images and launch all services in a single
-        shared deterministic gVisor sandbox. Blocks until all services exit or
-        until SIGINT/SIGTERM is received.
+  up      Build OCI bundles from Docker images and launch all services in a
+          single shared deterministic gVisor sandbox. Blocks until all services
+          exit or until SIGINT/SIGTERM is received.
 
-  down  Force-delete all containers and remove the work directory. Requires the
-        same --workdir used during 'up'.
+  down    Force-delete all containers and remove the work directory. Requires
+          the same --workdir used during 'up'.
+
+  verify  Run the spec N times (default 2) with runsc debug-logging enabled and
+          assert determinism invariants: identical digest+steps and identical
+          per-service stdout across all runs. Prints a PASS/FAIL report.
+          Requires privileged (root) runsc for multi-container or networked
+          specs (see --privileged).
 
 Flags (shared):
   -f / --file     Path to the JSON spec file. Required.
@@ -54,7 +61,12 @@ Flags (shared):
   --workdir       Work directory for OCI bundles and runsc state. 'up' creates
                   a temp dir if omitted; 'down' requires it explicitly.
   --seed          Seed override (uint64). Overrides the spec's 'seed' field.
-                  Only relevant for 'up'.
+
+Flags (verify only):
+  --runs          Number of runs to execute and compare. Default: 2.
+  --privileged    Use privileged (non-rootless) runsc with --network=sandbox.
+                  Required for multi-container specs and specs that use the
+                  shared in-sandbox netstack. Must be run as root.
 `
 
 func main() {
@@ -69,6 +81,8 @@ func main() {
 		runUp(os.Args[2:])
 	case "down":
 		runDown(os.Args[2:])
+	case "verify":
+		runVerify(os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Print(usageText)
 	default:
@@ -103,6 +117,38 @@ func runUp(args []string) {
 	}
 	if err := lifecycle.Up(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "up: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runVerify(args []string) {
+	fs := flag.NewFlagSet("verify", flag.ExitOnError)
+	specFile := fs.String("f", "", "path to the JSON spec file (required)")
+	fs.StringVar(specFile, "file", "", "path to the JSON spec file (required)")
+	runs := fs.Int("runs", 2, "number of runs to execute and compare")
+	seed := fs.Uint64("seed", 0, "determinism seed (overrides spec)")
+	runscPath := fs.String("runsc", lifecycle.DefaultRunscPath(), "path to runsc binary")
+	privileged := fs.Bool("privileged", false, "use privileged (non-rootless) runsc with --network=sandbox")
+
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintf(os.Stderr, "verify: %v\n", err)
+		os.Exit(1)
+	}
+	if *specFile == "" {
+		fmt.Fprintln(os.Stderr, "verify: -f <spec.json> is required")
+		fs.Usage()
+		os.Exit(1)
+	}
+
+	opts := lifecycle.VerifyOptions{
+		SpecPath:   *specFile,
+		Runs:       *runs,
+		Seed:       *seed,
+		RunscPath:  *runscPath,
+		Privileged: *privileged,
+	}
+	if err := lifecycle.Verify(opts); err != nil {
+		fmt.Fprintf(os.Stderr, "verify: %v\n", err)
 		os.Exit(1)
 	}
 }
