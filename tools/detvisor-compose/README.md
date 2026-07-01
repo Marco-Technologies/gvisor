@@ -26,6 +26,41 @@ make build TARGETS=//tools/detvisor-compose/...
 
 The binary is at `bazel-bin/tools/detvisor-compose/detvisor-compose_/detvisor-compose`.
 
+## Install on PATH (no make required after first build)
+
+`tools/detvisor-compose/install.sh` builds the binary (if needed) and installs
+a small wrapper named **`detvisor`** into `~/.local/bin`:
+
+```bash
+bash tools/detvisor-compose/install.sh   # run from repo root
+```
+
+The wrapper bakes the absolute paths to the built binary and runsc directly
+into its body, so it works under `sudo` even when `sudo` resets `PATH`/`HOME`.
+
+**Uninstall:**
+
+```bash
+rm ~/.local/bin/detvisor
+```
+
+**Usage after install:**
+
+```bash
+# Single-service (no root needed):
+detvisor up -f tools/detvisor-compose/sample.json
+
+# Multi-container / networked (requires root + privileged runsc):
+sudo detvisor up --privileged -f tools/detvisor-compose/examples/net-echo.json
+
+# Check running containers:
+detvisor ps -f <spec.json> --workdir <workdir>
+```
+
+If `~/.local/bin` is not yet on your `PATH`, the install script prints the
+exact line to add to your shell RC (`~/.bashrc` or `~/.zshrc`). It does **not**
+edit your RC files automatically.
+
 ## Spec format
 
 The spec is a JSON file at the top level. Fields:
@@ -216,6 +251,13 @@ The first service (after topological sorting by `depends_on`) becomes the
 sandbox root; remaining services join as sub-containers sharing the same
 kernel.
 
+**Signal handling:** `SIGINT` (Ctrl-C) or `SIGTERM` triggers a **clean
+teardown**: every launched container is force-deleted in reverse order
+(sub-containers before root) before the process exits. A second Ctrl-C while
+teardown is in progress hard-exits immediately so the user is never stuck. The
+old behaviour (printing "run `down` to clean up" and leaving the sandbox alive
+and pegging CPU) is gone.
+
 **`--privileged`** (default `false`): use privileged (non-rootless) runsc with
 `--network=sandbox` so all services share the deterministic in-sandbox netstack.
 Required for any multi-container or networked spec, and must be run as root.
@@ -230,6 +272,29 @@ detvisor-compose down -f <spec.json> --workdir DIR [--runsc PATH]
 
 Force-deletes all containers and removes the work directory. Requires the same
 `--workdir` used during `up`.
+
+### `ps`
+
+```
+detvisor-compose ps -f <spec.json> --workdir DIR [--runsc PATH]
+```
+
+Lists each service's container ID and runsc status by querying the runsc state
+directory. Useful for checking whether a sandbox is still running (e.g. after
+a Ctrl-C or a crash). The container IDs are the `dvcXXXXXXXX` tokens derived
+from service names via `containerID(name)`.
+
+Example output:
+
+```
+SERVICE               CONTAINER-ID    STATUS
+-------               ------------    ------
+db                    dvc1a2b3c4d     running
+client                dvc9f8e7d6c     stopped
+```
+
+Services whose container ID is not found in the runsc state directory show
+`not found` (the sandbox exited cleanly, or `--workdir` does not match).
 
 ### `verify`
 

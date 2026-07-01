@@ -126,7 +126,8 @@ func runOnce(runIdx int, ordered []spec.Service, seed uint64, runscPath string, 
 		return verify.RunResult{}, fmt.Errorf("creating stdout dir: %w", err)
 	}
 
-	rootID := ordered[0].Name
+	rootName := ordered[0].Name
+	rootID := containerID(rootName)
 	runscRoot := filepath.Join(workDir, ".runsc")
 	if err := os.MkdirAll(runscRoot, 0o755); err != nil {
 		return verify.RunResult{}, fmt.Errorf("creating runsc root dir: %w", err)
@@ -171,7 +172,7 @@ func runOnce(runIdx int, ordered []spec.Service, seed uint64, runscPath string, 
 	}()
 
 	// Create and start the root container.
-	if err := drvCfg.Create(rootID, bundleDirs[rootID]); err != nil {
+	if err := drvCfg.Create(rootID, bundleDirs[rootName]); err != nil {
 		return verify.RunResult{}, fmt.Errorf("creating root container: %w", err)
 	}
 	launched = append(launched, rootID)
@@ -179,33 +180,53 @@ func runOnce(runIdx int, ordered []spec.Service, seed uint64, runscPath string, 
 	var wg sync.WaitGroup
 	startErrors := make(chan error, len(ordered))
 
-	startCaptured := func(name string) {
+	startCaptured := func(display, id string, isSub bool) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out, err := startAndCapture(drvCfg, name)
+			var out string
+			var err error
+			if !isSub {
+				// Root: StartStreaming blocks until exit and captures stdout.
+				out, err = startAndCapture(drvCfg, id)
+			} else {
+				// Subcontainer: `runsc start` returns on launch, so block on the
+				// real exit via `runsc wait` (see lifecycle.go startService). Per-
+				// subcontainer stdout is not captured here (the container's stdio
+				// goes to create-time FDs, not this process); the determinism
+				// digest parsed from the debug log is the primary oracle.
+				if serr := drvCfg.Start(id); serr != nil {
+					err = serr
+				} else if code, werr := drvCfg.Wait(id); werr != nil {
+					err = werr
+				} else if code != 0 {
+					err = fmt.Errorf("exited with status %d", code)
+				}
+			}
 			if err != nil {
-				startErrors <- fmt.Errorf("service %q: %w", name, err)
+				startErrors <- fmt.Errorf("service %q: %w", display, err)
 				return
 			}
-			// Write captured stdout to file for persistence.
-			stdoutFile := filepath.Join(stdoutDir, name+".txt")
+			// Write captured stdout to file for persistence (keyed by the
+			// human-facing service name, not the mapped container ID).
+			stdoutFile := filepath.Join(stdoutDir, display+".txt")
 			_ = os.WriteFile(stdoutFile, []byte(out), 0o644)
 			stdoutMu.Lock()
-			serviceStdout[name] = out
+			serviceStdout[display] = out
 			stdoutMu.Unlock()
 		}()
 	}
 
-	startCaptured(rootID)
+	startCaptured(rootName, rootID, false)
 
 	for i := 1; i < len(ordered); i++ {
 		svc := ordered[i]
-		if err := drvCfg.Create(svc.Name, bundleDirs[svc.Name]); err != nil {
+		id := containerID(svc.Name)
+		if err := drvCfg.Create(id, bundleDirs[svc.Name]); err != nil {
 			return verify.RunResult{}, fmt.Errorf("creating sub-container %q: %w", svc.Name, err)
 		}
-		launched = append(launched, svc.Name)
-		startCaptured(svc.Name)
+		launched = append(launched, id)
+		startCaptured(svc.Name, id, true)
 	}
 
 	wg.Wait()

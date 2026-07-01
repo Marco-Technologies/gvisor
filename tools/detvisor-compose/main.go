@@ -39,6 +39,7 @@ Usage:
   detvisor-compose up     -f <spec.json> [--seed N] [--runsc PATH] [--workdir DIR] [--privileged] [--abort-on-exit]
   detvisor-compose down   -f <spec.json> --workdir DIR [--runsc PATH]
   detvisor-compose verify -f <spec.json> [--runs N] [--seed S] [--runsc PATH] [--privileged]
+  detvisor-compose ps     -f <spec.json> --workdir DIR [--runsc PATH]
 
 Commands:
   up      Build OCI bundles from Docker images and launch all services in a
@@ -46,11 +47,17 @@ Commands:
           stderr are streamed live, line-by-line, prefixed with the service
           name. Blocks until all services exit (or, with --abort-on-exit, until
           the FIRST service exits) or until SIGINT/SIGTERM is received.
+          Ctrl-C triggers a clean teardown (all containers deleted in reverse
+          order); a second Ctrl-C hard-exits immediately.
           Multi-container or networked specs require --privileged (root) runsc
           (see --privileged).
 
   down    Force-delete all containers and remove the work directory. Requires
           the same --workdir used during 'up'.
+
+  ps      List each service's container ID and runsc status (running/stopped/
+          not found) by querying the runsc state directory. Requires the same
+          --workdir used during 'up'.
 
   verify  Run the spec N times (default 2) with runsc debug-logging enabled and
           assert determinism invariants: identical digest+steps and identical
@@ -101,6 +108,8 @@ func main() {
 		runDown(os.Args[2:])
 	case "verify":
 		runVerify(os.Args[2:])
+	case "ps", "status":
+		runPS(os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Print(usageText)
 	default:
@@ -171,6 +180,34 @@ func runVerify(args []string) {
 	}
 	if err := lifecycle.Verify(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "verify: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runPS(args []string) {
+	fs := flag.NewFlagSet("ps", flag.ExitOnError)
+	specFile := fs.String("f", "", "path to the JSON spec file (required)")
+	fs.StringVar(specFile, "file", "", "path to the JSON spec file (required)")
+	workDir := fs.String("workdir", "", "work directory used during 'up' (required)")
+	runscPath := fs.String("runsc", lifecycle.DefaultRunscPath(), "path to runsc binary")
+
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintf(os.Stderr, "ps: %v\n", err)
+		os.Exit(1)
+	}
+	if *specFile == "" {
+		fmt.Fprintln(os.Stderr, "ps: -f <spec.json> is required")
+		fs.Usage()
+		os.Exit(1)
+	}
+
+	opts := lifecycle.PSOptions{
+		SpecPath:  *specFile,
+		WorkDir:   *workDir,
+		RunscPath: *runscPath,
+	}
+	if err := lifecycle.PS(opts); err != nil {
+		fmt.Fprintf(os.Stderr, "ps: %v\n", err)
 		os.Exit(1)
 	}
 }

@@ -135,8 +135,20 @@ func (p *Init) Create(ctx context.Context, r *CreateConfig) (err error) {
 	if socket != nil {
 		opts.ConsoleSocket = socket
 	}
-	if p.Sandbox {
+	// Set opts.IO for ALL containers (sandbox root and joined sub-containers)
+	// so `runsc create` inherits the real *os.File pipe fds directly. Without
+	// this, a sub-container left cmd.Stdout/Stderr nil, which drove Runsc.Create
+	// into cmdOutput() — that captures into a *bytes.Buffer, making os/exec
+	// create an internal os.Pipe. Since sub-container create-time stdio FDs are
+	// handed to the persistent sandbox (see runsc/container createSubcontainer),
+	// the sandbox kept that pipe's write-end open, so os/exec's copy goroutine
+	// never saw EOF and cmd.Wait() blocked forever holding the service mutex,
+	// wedging the subsequent StartContainer. A real *os.File fd is passed
+	// straight through, so Wait() returns as soon as `runsc create` exits.
+	if p.io != nil {
 		opts.IO = p.io
+	}
+	if p.Sandbox {
 		// UserLog is only useful for sandbox.
 		opts.UserLog = p.UserLog
 	}

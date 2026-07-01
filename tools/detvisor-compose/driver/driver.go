@@ -32,6 +32,7 @@ package driver
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -126,6 +127,53 @@ func (c *Config) Start(containerID string) error {
 	return nil
 }
 
+// waitResult is the JSON emitted by `runsc wait <cid>`.
+type waitResult struct {
+	ID         string `json:"id"`
+	ExitStatus int    `json:"exitStatus"`
+}
+
+// Wait blocks until the container's init process exits and returns its exit
+// status. It shells out to `runsc wait <cid>`, which connects to the sandbox
+// and blocks until the container's init terminates.
+//
+// This is essential for SUBCONTAINERS: `runsc start <subcontainer>` returns as
+// soon as the container is launched (it does NOT block until exit), so relying
+// on `start` returning to mean "the service exited" causes the orchestrator to
+// tear down a still-running stack. `runsc wait` reflects the ACTUAL lifetime.
+// For a never-exiting service (a server) Wait blocks until the container is
+// killed (e.g. by teardown), which is the desired behavior.
+func (c *Config) Wait(containerID string) (int, error) {
+	tmpFile, err := os.CreateTemp("", "detvisor-runsc-wait-*")
+	if err != nil {
+		return -1, fmt.Errorf("creating temp wait file: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	defer os.Remove(tmpName)
+	defer tmpFile.Close()
+
+	args := append(c.globalFlags(), "wait", containerID)
+	cmd := exec.Command(c.RunscPath, args...)
+	cmd.Stdout = tmpFile // *os.File → fd passed directly, no pipe (see runCmd)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return -1, fmt.Errorf("runsc wait %q: %w", containerID, err)
+	}
+
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		return -1, fmt.Errorf("seeking wait output: %w", err)
+	}
+	data, err := io.ReadAll(tmpFile)
+	if err != nil {
+		return -1, fmt.Errorf("reading wait output: %w", err)
+	}
+	var wr waitResult
+	if err := json.Unmarshal(bytes.TrimSpace(data), &wr); err != nil {
+		return -1, fmt.Errorf("parsing runsc wait output %q: %w", string(data), err)
+	}
+	return wr.ExitStatus, nil
+}
+
 // StartArgs returns the full argv slice (without the binary name) that would
 // be passed to runsc to start containerID. This lets callers construct their
 // own exec.Cmd when they need to redirect stdout (e.g. for verify's stdout
@@ -200,6 +248,54 @@ func streamLines(r io.Reader, w io.Writer, prefix string, capture io.Writer) {
 			fmt.Fprintf(capture, "%s\n", line)
 		}
 	}
+}
+
+// ContainerState is an entry returned by `runsc list --format=json`.
+// Only the fields we need are decoded; additional fields are silently ignored.
+type ContainerState struct {
+	// ID is the OCI container ID (e.g. "dvc1a2b3c4d").
+	ID string `json:"id"`
+	// Status is the OCI container status string, e.g. "running", "stopped",
+	// "created", "paused".
+	Status string `json:"status"`
+}
+
+// List returns the state of all containers known to the runsc root directory.
+// It shells out to `runsc list --format=json` and decodes the JSON array.
+// Returns an empty slice (not an error) when no containers are running.
+func (c *Config) List() ([]ContainerState, error) {
+	tmpFile, err := os.CreateTemp("", "detvisor-runsc-list-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating temp list file: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	defer os.Remove(tmpName)
+	defer tmpFile.Close()
+
+	args := append(c.globalFlags(), "list", "--format=json")
+	cmd := exec.Command(c.RunscPath, args...)
+	cmd.Stdout = tmpFile // *os.File → no pipe, no daemon-inherited write-end
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("runsc list: %w", err)
+	}
+
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("seeking list output: %w", err)
+	}
+	data, err := io.ReadAll(tmpFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading list output: %w", err)
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
+		return nil, nil
+	}
+	var states []ContainerState
+	if err := json.Unmarshal(data, &states); err != nil {
+		return nil, fmt.Errorf("parsing runsc list output %q: %w", string(data), err)
+	}
+	return states, nil
 }
 
 // Kill sends a signal (e.g. "TERM") to a container's init process via the

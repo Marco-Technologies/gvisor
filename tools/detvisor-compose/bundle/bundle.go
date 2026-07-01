@@ -162,15 +162,24 @@ func extractRootfs(image, destDir string) error {
 }
 
 // inspectImage returns image metadata from `docker inspect --type=image`.
+//
+// It prefers a locally-present image and only falls back to `docker pull` when
+// the image is not available locally. This lets local-only images (e.g. an
+// app image built locally with no registry, like insights-platform-agent:latest)
+// work offline: pulling them would fail with "pull access denied / repository
+// does not exist". Public base images that are absent are still pulled once.
 func inspectImage(image string) (*imageMetadata, error) {
-	// Pull the image first so inspect always works.
-	if _, err := runCommand("docker", "pull", image); err != nil {
-		return nil, fmt.Errorf("docker pull %q: %w", image, err)
-	}
-
 	out, err := runCommand("docker", "inspect", "--type=image", image)
 	if err != nil {
-		return nil, fmt.Errorf("docker inspect: %w", err)
+		// Not present locally; try to pull once, then inspect again.
+		if _, perr := runCommand("docker", "pull", image); perr != nil {
+			return nil, fmt.Errorf("image %q not present locally and pull failed "+
+				"(local-only images must be built/loaded before running): %w", image, perr)
+		}
+		out, err = runCommand("docker", "inspect", "--type=image", image)
+		if err != nil {
+			return nil, fmt.Errorf("docker inspect after pull: %w", err)
+		}
 	}
 
 	// docker inspect returns a JSON array.
