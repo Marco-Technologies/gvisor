@@ -700,8 +700,8 @@ func New(args Args) (*Loader, error) {
 	tk.SetClocks(time.NewCalibratedClocks(), params)
 
 	if args.Conf.Deterministic {
-		// Build a VirtualTimeline whose monotonic clock starts at 0 and
-		// realtime clock starts at a fixed deterministic epoch.
+		// Build a VirtualTimeline whose realtime clock starts at a fixed
+		// deterministic epoch. The monotonic clock starts at 1 s (non-zero).
 		//
 		// detEpochNS is the fixed realtime epoch for all deterministic runs,
 		// chosen as 2024-01-01T00:00:00Z in nanoseconds since the Unix epoch.
@@ -714,7 +714,16 @@ func New(args Args) (*Loader, error) {
 		// timestamp of a specific recorded run).
 		const detEpochNS = int64(1704067200) * int64(1e9) // 2024-01-01T00:00:00Z
 
-		vt := ktime.NewVirtualTimeline(0, detEpochNS)
+		// Start the monotonic clock at 1 s (1_000_000_000 ns) rather than 0.
+		// Go's runtime asserts nanotime() != 0 during startup
+		// (runtime.main: "if runtimeInitTime == 0 { throw(...) }"), so
+		// every Go binary panics at startup when the virtual monotonic clock
+		// starts at exactly zero. Any fixed non-zero value satisfies the
+		// assertion without breaking determinism — two runs that start from
+		// the same seed will still see identical monotonic values because
+		// this base is a constant, not a function of the host clock.
+		const detInitMonotonicNS = int64(1_000_000_000) // 1 s; arbitrary fixed non-zero base
+		vt := ktime.NewVirtualTimeline(detInitMonotonicNS, detEpochNS)
 		tk.SetDeterministicTimeline(vt, params)
 		l.det = vt
 		// TODO(detvisor/phase2c): Wire the advance-on-quiescence driver here.
