@@ -322,13 +322,33 @@ type CreateArgs struct {
 	// CID is the ID of the container to start.
 	CID string
 
-	// FilePayload may contain a TTY file for the terminal, if enabled.
+	// HasStdios indicates that the FilePayload contains stdin, stdout, and
+	// stderr as the first 3 files (non-TTY case). When false, the payload
+	// contains at most 1 file (TTY).
+	HasStdios bool
+
+	// FilePayload may contain:
+	//   * stdin, stdout, stderr (when HasStdios is true, non-TTY case), OR
+	//   * a TTY file for the terminal (when HasStdios is false and terminal enabled).
 	urpc.FilePayload
 }
 
 // CreateSubcontainer creates a container within a sandbox.
 func (cm *containerManager) CreateSubcontainer(args *CreateArgs, _ *struct{}) error {
 	log.Debugf("containerManager.CreateSubcontainer: %s", args.CID)
+
+	if args.HasStdios {
+		// Non-TTY case: first 3 files are stdin, stdout, stderr captured at
+		// create time (when docker has wired the log pipe to this process).
+		if len(args.Files) != 3 {
+			return fmt.Errorf("create arguments with HasStdios must have exactly 3 files, got %d", len(args.Files))
+		}
+		stdios, err := fd.NewFromFiles(args.Files[:3])
+		if err != nil {
+			return fmt.Errorf("error dup'ing stdio files: %w", err)
+		}
+		return cm.l.createSubcontainer(args.CID, nil, stdios)
+	}
 
 	if len(args.Files) > 1 {
 		return fmt.Errorf("start arguments must have at most 1 files for TTY")
@@ -341,7 +361,7 @@ func (cm *containerManager) CreateSubcontainer(args *CreateArgs, _ *struct{}) er
 			return fmt.Errorf("error dup'ing TTY file: %w", err)
 		}
 	}
-	return cm.l.createSubcontainer(args.CID, tty)
+	return cm.l.createSubcontainer(args.CID, tty, nil)
 }
 
 // StartArgs contains arguments to the Start method.

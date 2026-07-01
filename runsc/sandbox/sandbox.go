@@ -409,21 +409,32 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 }
 
 // CreateSubcontainer creates a container inside the sandbox.
-func (s *Sandbox) CreateSubcontainer(conf *config.Config, cid string, tty *os.File) error {
+// tty is non-nil when the container uses a terminal (--console-socket).
+// stdios is non-nil for non-TTY containers; it holds the create-time
+// stdin/stdout/stderr (docker wires the log pipe here, not to "runsc start").
+func (s *Sandbox) CreateSubcontainer(conf *config.Config, cid string, tty *os.File, stdios []*os.File) error {
 	log.Debugf("Create sub-container %q in sandbox %q, PID: %d", cid, s.ID, s.Pid.Load())
 
-	var files []*os.File
+	var args boot.CreateArgs
+	args.CID = cid
+
 	if tty != nil {
-		files = []*os.File{tty}
-	}
-	if err := s.configureStdios(conf, files); err != nil {
-		return err
+		// Terminal case: send the TTY file.
+		files := []*os.File{tty}
+		if err := s.configureStdios(conf, files); err != nil {
+			return err
+		}
+		args.FilePayload = urpc.FilePayload{Files: files}
+	} else if len(stdios) == 3 {
+		// Non-TTY case: send stdin/stdout/stderr captured at create time so
+		// the sentry can relay guest output to the container log pipe.
+		if err := s.configureStdios(conf, stdios); err != nil {
+			return err
+		}
+		args.HasStdios = true
+		args.FilePayload = urpc.FilePayload{Files: stdios}
 	}
 
-	args := boot.CreateArgs{
-		CID:         cid,
-		FilePayload: urpc.FilePayload{Files: files},
-	}
 	if err := s.call(boot.ContMgrCreateSubcontainer, &args, nil); err != nil {
 		return fmt.Errorf("creating sub-container %q: %w", cid, err)
 	}

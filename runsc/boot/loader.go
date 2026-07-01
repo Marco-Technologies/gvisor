@@ -367,6 +367,12 @@ type execProcess struct {
 	// TTY file is passed during container create and must be saved until
 	// container start.
 	hostTTY *fd.FD
+
+	// createStdioFDs holds stdin, stdout, and stderr captured at container
+	// create time (non-TTY sub-container case). Docker wires the container log
+	// pipe to the "runsc create" process, not to "runsc start", so we must
+	// capture stdio at create time and use them at start time.
+	createStdioFDs []*fd.FD
 }
 
 // fdMapping maps guest to host file descriptors. Guest file descriptors are
@@ -1285,15 +1291,25 @@ func (l *Loader) run() error {
 }
 
 // createSubcontainer creates a new container inside the sandbox.
-func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
+// tty is non-nil when the container uses a terminal (--console-socket).
+// createStdioFDs holds the create-time stdin/stdout/stderr for non-TTY
+// sub-containers (captured when docker has the log pipe wired up).
+func (l *Loader) createSubcontainer(cid string, tty *fd.FD, createStdioFDs []*fd.FD) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	eid := execID{cid: cid}
 	if _, ok := l.processes[eid]; ok {
+		// Close the FDs we were given to avoid leaking them.
+		for _, f := range createStdioFDs {
+			_ = f.Close()
+		}
+		if tty != nil {
+			_ = tty.Close()
+		}
 		return fmt.Errorf("container %q already exists", cid)
 	}
-	l.processes[eid] = &execProcess{hostTTY: tty}
+	l.processes[eid] = &execProcess{hostTTY: tty, createStdioFDs: createStdioFDs}
 	return nil
 }
 
@@ -1373,6 +1389,18 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		}
 		info.stdioFDs = []*fd.FD{ep.hostTTY, ep.hostTTY, ep.hostTTY}
 		ep.hostTTY = nil
+	} else if len(ep.createStdioFDs) == 3 {
+		// Prefer create-time stdio FDs when available. Docker wires the
+		// container log pipe to the "runsc create" process, not "runsc start",
+		// so the start-time FDs (stdioFDs) would point to a discarded buffer
+		// rather than the actual log pipe.
+		log.Debugf("startSubcontainer %q: using create-time stdio FDs", cid)
+		info.stdioFDs = ep.createStdioFDs
+		ep.createStdioFDs = nil
+		// Close the start-time FDs since we're not using them.
+		for _, f := range stdioFDs {
+			_ = f.Close()
+		}
 	} else {
 		info.stdioFDs = stdioFDs
 	}
@@ -1590,6 +1618,13 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	// Remove all container thread groups from the map.
 	for key := range l.processes {
 		if key.cid == cid {
+			ep := l.processes[key]
+			// Close any create-time stdio FDs that were never consumed by
+			// startSubcontainer (e.g. when container is destroyed before start).
+			for _, f := range ep.createStdioFDs {
+				_ = f.Close()
+			}
+			ep.createStdioFDs = nil
 			delete(l.processes, key)
 		}
 	}
