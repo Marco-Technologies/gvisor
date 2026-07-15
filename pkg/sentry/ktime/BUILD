@@ -65,6 +65,7 @@ go_library(
         "synthetic_timer_list.go",
         "synthetic_timer_set.go",
         "uint64_range.go",
+        "virtual_timeline.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
@@ -83,6 +84,7 @@ go_test(
     size = "small",
     srcs = [
         "synthetic_timer_test.go",
+        "virtual_timeline_test.go",
     ],
     library = ":ktime",
 )

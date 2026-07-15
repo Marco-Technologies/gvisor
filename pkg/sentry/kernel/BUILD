@@ -138,6 +138,13 @@ declare_mutex(
 )
 
 declare_mutex(
+    name = "det_tcpip_timer_mutex",
+    out = "det_tcpip_timer_mutex.go",
+    package = "kernel",
+    prefix = "detTcpipTimer",
+)
+
+declare_mutex(
     name = "cgroup_mounts_mutex",
     out = "cgroup_mounts_mutex.go",
     package = "kernel",
@@ -324,6 +331,7 @@ go_library(
         "thread_group_unsafe.go",
         "threads.go",
         "threads_impl.go",
+        "det_tcpip_timer_mutex.go",
         "timekeeper.go",
         "timekeeper_state.go",
         "timekeeper_tcpip_timer_mutex.go",
@@ -371,6 +379,7 @@ go_library(
         "//pkg/secio",
         "//pkg/sentry/arch",
         "//pkg/sentry/checkpoint",
+        "//pkg/sentry/detsched",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/fdcollector",
         "//pkg/sentry/fscheckpoint",
@@ -429,6 +438,7 @@ go_test(
     name = "kernel_test",
     size = "small",
     srcs = [
+        "det_timer_test.go",
         "fd_table_test.go",
         "table_test.go",
         "task_test.go",
@@ -444,6 +454,7 @@ go_test(
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/kernel/sched",
+        "//pkg/sentry/ktime",
         "//pkg/sentry/limits",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/time",

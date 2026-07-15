@@ -199,6 +199,12 @@ type Stack struct {
 	// allowConnectedOnSave indicates whether connections should be
 	// allowed to remain connected during save.
 	allowConnectedOnSave bool
+
+	// tcpDetSched is the deterministic cooperative scheduler passed in via
+	// Options.TCPDetScheduler. It is nil in non-deterministic mode and is
+	// stored nosave because scheduler state is not serialised across
+	// checkpoint/restore.
+	tcpDetSched TCPDetScheduler `state:"nosave"`
 }
 
 // NetworkProtocolFactory instantiates a network protocol.
@@ -212,6 +218,38 @@ type NetworkProtocolFactory func(*Stack) NetworkProtocol
 // TransportProtocolFactory must not attempt to modify the stack, it may only
 // query the stack.
 type TransportProtocolFactory func(*Stack) TransportProtocol
+
+// TCPDetScheduler is the interface that the deterministic cooperative scheduler
+// (pkg/sentry/detsched) must satisfy so that the TCP dispatcher can register
+// its processor goroutines as scheduler participants without importing the
+// sentry package (which would create an import cycle).
+//
+// All methods have nil-receiver semantics: a nil TCPDetScheduler is valid and
+// treated as "deterministic mode disabled" — callers may guard with != nil or
+// call methods unconditionally, whichever is cleaner at the call site.
+type TCPDetScheduler interface {
+	// Register adds the goroutine with the given id to the scheduler and
+	// places it in the YIELDED (immediately runnable) state. It must be
+	// called before Acquire.
+	Register(id uint64)
+
+	// Acquire blocks until the scheduler grants the run token to the task
+	// with the given id, then returns. No-op if the receiver is nil.
+	Acquire(id uint64)
+
+	// Park atomically releases the run token and blocks the calling
+	// goroutine until the scheduler grants it back. wake is the set of
+	// buffered channels the scheduler polls (len > 0 ↔ ready) to determine
+	// when this goroutine is eligible to run again. external must be true
+	// iff at least one of the channels can be signalled by a non-task
+	// goroutine. No-op if the receiver is nil.
+	Park(id uint64, wake []<-chan struct{}, external bool)
+
+	// Unregister removes the goroutine with the given id from the scheduler
+	// and hands the run token to the next runnable participant. No-op if the
+	// receiver is nil.
+	Unregister(id uint64)
+}
 
 // Options contains optional Stack configuration.
 type Options struct {
@@ -276,6 +314,15 @@ type Options struct {
 
 	// SecureRNG is a cryptographically secure random number generator.
 	SecureRNG io.Reader
+
+	// TCPDetScheduler is the deterministic cooperative scheduler used to
+	// serialise TCP processor goroutines. When non-nil, each processor
+	// goroutine registers itself as a participant before entering its work
+	// loop, acquires the run token before processing any work, and parks
+	// (releases the token) when blocking on the sleeper.Fetch primitive.
+	// When nil (the default), the TCP processor goroutines are completely
+	// unmodified — the non-deterministic code path is byte-for-byte unchanged.
+	TCPDetScheduler TCPDetScheduler
 }
 
 // TransportEndpointInfo holds useful information about a transport endpoint
@@ -441,6 +488,7 @@ func New(opts Options) *Stack {
 		tcpInvalidRateLimit:   defaultTCPInvalidRateLimit,
 		tsOffsetSecret:        secureRNG.Uint32(),
 		allowLiveTCPMigration: opts.AllowLiveTCPMigration,
+		tcpDetSched:           opts.TCPDetScheduler,
 	}
 
 	// Add specified network protocols.
@@ -464,6 +512,14 @@ func New(opts Options) *Stack {
 	s.demux = newTransportDemuxer(s)
 
 	return s
+}
+
+// TCPDetSched returns the deterministic cooperative scheduler passed in via
+// Options.TCPDetScheduler, or nil if deterministic mode is not enabled.
+// Transport protocols that need to participate in deterministic scheduling
+// (e.g., TCP) should call this during initialisation.
+func (s *Stack) TCPDetSched() TCPDetScheduler {
+	return s.tcpDetSched
 }
 
 // NextNICID allocates the next available NIC ID and returns it.

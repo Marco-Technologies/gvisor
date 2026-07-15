@@ -161,7 +161,7 @@ func (s *Socket) blockingAccept(t *kernel.Task, peerAddr *transport.Address) (tr
 			return ep, err
 		}
 
-		if err := t.Block(ch); err != nil {
+		if err := t.BlockOnChannel(s, ch); err != nil {
 			return nil, syserr.FromError(err)
 		}
 	}
@@ -705,7 +705,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 			break
 		}
 
-		if err = t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+		if err = t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
 				err = linuxerr.ErrWouldBlock
 			}
@@ -739,6 +739,25 @@ func (s *Socket) EventRegister(e *waiter.Entry) error {
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (s *Socket) EventUnregister(e *waiter.Entry) {
 	s.ep.EventUnregister(e)
+}
+
+// ExternallyNotified implements the deterministic scheduler's external-waiter
+// predicate. A unix-domain socket's transport endpoint may be host-FD-backed
+// (a connectionedEndpoint with a boundSocketFD registered with pkg/fdnotifier,
+// whose readiness is delivered by the non-task epoll goroutine), in which case
+// the wait is genuinely external. A purely in-sentry unix socket is instead
+// task-driven (its peer is another task), and would be correctly handled by the
+// task scheduler.
+//
+// We deliberately return true unconditionally rather than inspecting the
+// endpoint type: this is the conservative-correct choice the deterministic
+// scheduler asks for. Over-marking an in-sentry unix socket as external only
+// makes the deadlock poller wait longer (safe, and the labeled long-real-time
+// backstop still surfaces a genuine hang as a warning); under-marking a
+// host-backed one would risk a FALSE deadlock. Used only in DetVisor
+// deterministic mode; ignored otherwise.
+func (s *Socket) ExternallyNotified() bool {
+	return true
 }
 
 // Shutdown implements the linux syscall shutdown(2) for sockets backed by
@@ -887,7 +906,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			dst = dst.DropFirst64(n)
 		}
 
-		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+		if err := t.BlockWithDeadlineOn(s, ch, haveDeadline, deadline); err != nil {
 			if total > 0 {
 				err = nil
 			}

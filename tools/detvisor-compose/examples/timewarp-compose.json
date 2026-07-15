@@ -1,0 +1,27 @@
+{
+  "seed": 1,
+  "services": [
+    {
+      "name": "db",
+      "image": "postgres:17-alpine",
+      "command": [
+        "sh",
+        "-c",
+        "initdb -D /tmp/pg -U postgres -A trust --no-sync >/dev/null 2>&1 && exec postgres -D /tmp/pg -c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=/tmp -c fsync=off -c autovacuum=off -c bgwriter_delay=10000 -c wal_writer_delay=10000 -c checkpoint_timeout=86400"
+      ],
+      "user": "70:70",
+      "depends_on": []
+    },
+    {
+      "name": "client",
+      "image": "postgres:17-alpine",
+      "command": [
+        "sh",
+        "-c",
+        "export PGCONNECT_TIMEOUT=2; i=0; until psql -h 127.0.0.1 -p 5432 -U postgres -tAc 'SELECT 1' >/dev/null 2>&1; do i=$((i+1)); if [ $i -ge 60 ]; then echo 'DEMO-FAIL: db never accepted connections'; exit 1; fi; sleep 0.5; done; PSQL='psql -h 127.0.0.1 -p 5432 -U postgres -tAqX'; echo \"BEFORE=$($PSQL -c 'SELECT now()')\"; echo \"UUID=$($PSQL -c 'SELECT gen_random_uuid()')\"; echo \"RAND=$($PSQL -c 'SELECT random()')\"; $PSQL -c 'SELECT pg_sleep(86400)' >/dev/null; echo \"AFTER=$($PSQL -c 'SELECT now()')\"; echo 'DEMO-DONE'"
+      ],
+      "user": "70:70",
+      "depends_on": ["db"]
+    }
+  ]
+}

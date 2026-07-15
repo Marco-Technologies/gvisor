@@ -304,11 +304,15 @@ func Gettimeofday(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 	}
 
 	if tz != hostarch.Addr(0) {
-		// Ask the time package for the timezone.
-		_, offset := time.Now().Zone()
-		// This int32 array mimics linux's struct timezone.
-		timezone := []int32{-int32(offset) / 60, 0}
-		_, err := primitive.CopyInt32SliceOut(t, tz, timezone)
+		var timezone [2]int32 // mimics Linux's struct timezone: {tz_minuteswest, tz_dsttime}
+		if !t.Kernel().Deterministic() {
+			// Ask the time package for the host timezone offset.
+			_, offset := time.Now().Zone()
+			timezone[0] = -int32(offset) / 60
+		}
+		// In deterministic mode, return UTC (offset 0, DST 0) so that two
+		// same-seed runs are byte-identical regardless of host timezone.
+		_, err := primitive.CopyInt32SliceOut(t, tz, timezone[:])
 		return 0, nil, err
 	}
 	return 0, nil, nil

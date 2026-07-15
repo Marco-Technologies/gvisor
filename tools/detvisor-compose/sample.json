@@ -1,0 +1,29 @@
+{
+  "seed": 20240101,
+  "services": [
+    {
+      "name": "db",
+      "image": "postgres:17-alpine",
+      "command": [
+        "sh",
+        "-c",
+        "initdb -D /tmp/pg -U postgres -A trust --no-sync && pg_ctl -D /tmp/pg -o \"-c listen_addresses='' -c unix_socket_directories=/tmp -c fsync=off\" -w start && psql -h /tmp -U postgres -tAc 'select now()' && pg_ctl -D /tmp/pg stop"
+      ],
+      "env": {
+        "PGDATA": "/tmp/pg"
+      },
+      "user": "70:70",
+      "depends_on": []
+    },
+    {
+      "name": "observer",
+      "image": "busybox:latest",
+      "command": [
+        "sh",
+        "-c",
+        "sleep 2 && date -u && echo 'observer: done'"
+      ],
+      "depends_on": ["db"]
+    }
+  ]
+}

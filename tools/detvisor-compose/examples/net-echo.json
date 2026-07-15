@@ -1,0 +1,23 @@
+{
+  "seed": 1,
+  "services": [
+    {
+      "name": "server",
+      "image": "busybox:latest",
+      "command": [
+        "sh", "-c",
+        "while true; do echo 'DETVISOR-ECHO-RESPONSE' | nc -l -p 5000; done"
+      ],
+      "depends_on": []
+    },
+    {
+      "name": "client",
+      "image": "busybox:latest",
+      "command": [
+        "sh", "-c",
+        "i=0; while [ $i -lt 20 ]; do resp=$(nc -w 1 127.0.0.1 5000 2>/dev/null </dev/null); if [ -n \"$resp\" ]; then echo \"client received: $resp\"; exit 0; fi; i=$((i+1)); sleep 0.3; done; echo 'client: no response after retries'; exit 1"
+      ],
+      "depends_on": ["server"]
+    }
+  ]
+}

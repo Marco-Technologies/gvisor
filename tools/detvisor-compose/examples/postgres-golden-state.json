@@ -1,0 +1,27 @@
+{
+  "seed": 42,
+  "services": [
+    {
+      "name": "db",
+      "image": "postgres:17-alpine",
+      "command": [
+        "sh",
+        "-c",
+        "initdb -D /tmp/pg -U postgres -A trust --no-sync >/dev/null 2>&1 && exec postgres -D /tmp/pg -c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=/tmp -c fsync=off -c autovacuum=off -c bgwriter_delay=10000 -c wal_writer_delay=10000 -c checkpoint_timeout=86400"
+      ],
+      "user": "70:70",
+      "depends_on": []
+    },
+    {
+      "name": "client",
+      "image": "postgres:17-alpine",
+      "command": [
+        "sh",
+        "-c",
+        "export PGCONNECT_TIMEOUT=2; i=0; until psql -h 127.0.0.1 -p 5432 -U postgres -tAc 'SELECT 1' >/dev/null 2>&1; do i=$((i+1)); [ $i -ge 120 ] && echo 'GOLDEN-FAIL: db never ready' && exit 1; sleep 0.5; done; PSQL='psql -h 127.0.0.1 -p 5432 -U postgres -tAqX'; $PSQL -c 'CREATE TABLE events (id serial primary key, u uuid, r double precision, t timestamptz, ct timestamptz)'; $PSQL -c \"INSERT INTO events (u, r, t, ct) SELECT gen_random_uuid(), random(), now(), clock_timestamp() FROM generate_series(1, 50)\"; $PSQL -c 'SELECT pg_sleep(86400)' >/dev/null; $PSQL -c \"INSERT INTO events (u, r, t, ct) SELECT gen_random_uuid(), random(), now(), clock_timestamp() FROM generate_series(1, 50)\"; echo '=== CANONICAL DUMP BEGIN ==='; echo 'EVENTS_MD5:'; $PSQL -c 'SELECT md5(string_agg(events::text, chr(10) ORDER BY id)) FROM events'; echo 'SEQ_LAST:'; $PSQL -c 'SELECT last_value FROM events_id_seq'; echo 'EVENTS_STATS:'; $PSQL -c 'SELECT count(*), round(sum(r)::numeric,6), min(t), max(t) FROM events'; echo '=== CANONICAL DUMP END ==='"
+      ],
+      "user": "70:70",
+      "depends_on": ["db"]
+    }
+  ]
+}

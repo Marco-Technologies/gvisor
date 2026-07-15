@@ -77,6 +77,11 @@ func (q *epQueue) empty() bool {
 	return v
 }
 
+// processorDetSchedBase is the high bit-range used for synthetic processor IDs
+// in the deterministic scheduler. These IDs are guaranteed not to collide with
+// task TIDs, which live in the low-integer range (Linux PID max ≤ 2^22 ≈ 4M).
+const processorDetSchedBase = uint64(0x8000_0000_0000_0000)
+
 // processor is responsible for processing packets queued to a tcp endpoint.
 //
 // +stateify savable
@@ -88,16 +93,51 @@ type processor struct {
 	pauseWaker       sleep.Waker   `state:"nosave"`
 	pauseChan        chan struct{} `state:"nosave"`
 	resumeChan       chan struct{} `state:"nosave"`
+	// detSched is the deterministic cooperative scheduler, or nil when
+	// deterministic mode is disabled. Set once at init time; read-only
+	// thereafter (no lock required).
+	detSched stack.TCPDetScheduler `state:"nosave"`
+	// detSchedID is the stable synthetic ID used to register this processor
+	// goroutine with detSched. It is non-zero only when detSched != nil.
+	detSchedID uint64 `state:"nosave"`
+	// detWakeCh is a buffered (size 1) channel. It is closed-or-sent-to by the
+	// waker assertion path (newEndpointWaker.Assert) so that the deterministic
+	// scheduler can detect — via len(detWakeCh) > 0 — that this processor has
+	// work to do, without destructively draining the channel. It is non-nil
+	// only when detSched != nil.
+	detWakeCh chan struct{} `state:"nosave"`
 }
 
 func (p *processor) close() {
 	p.closeWaker.Assert()
+	// DetVisor: also signal detWakeCh so the deterministic scheduler sees
+	// this processor as runnable and can grant it the token to observe the
+	// close. Non-blocking send; if already signalled, the processor will
+	// run anyway.
+	if p.detWakeCh != nil {
+		select {
+		case p.detWakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (p *processor) queueEndpoint(ep *Endpoint) {
 	// Queue an endpoint for processing by the processor goroutine.
 	p.epQ.enqueue(ep)
 	p.newEndpointWaker.Assert()
+	// DetVisor: if the deterministic scheduler is active, signal detWakeCh so
+	// the scheduler can see — via len(detWakeCh) > 0 — that this processor is
+	// ready to run. The send is non-blocking: if the channel already has a
+	// pending signal the processor is already marked runnable; dropping the
+	// extra signal is safe because the processor will drain all queued
+	// endpoints in one batch.
+	if p.detWakeCh != nil {
+		select {
+		case p.detWakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // deliverAccepted delivers a passively connected endpoint to the accept queue
@@ -290,12 +330,93 @@ func handleListen(ep *Endpoint) {
 
 // start runs the main loop for a processor which is responsible for all TCP
 // processing for TCP endpoints.
+//
+// # Deterministic scheduler integration (DetVisor)
+//
+// When p.detSched != nil, this goroutine participates in the cooperative
+// run-token scheduler. The INVARIANT that prevents lock inversion is:
+//
+//	Acquire the run token BEFORE any netstack lock.
+//	Park/Release AFTER releasing all netstack locks.
+//
+// This mirrors the ordering used by task goroutines (see task_run.go) and is
+// required for deadlock-freedom: if a netstack lock were held while waiting to
+// acquire the token, a task goroutine that holds the token and tries to take
+// the same netstack lock would deadlock.
+//
+// Concretely:
+//   - Register + Acquire happen before the loop (no netstack lock held).
+//   - Inside the loop, the token is held across all endpoint processing work.
+//   - When the sleeper has no pending waker, we Park (release token + sleep)
+//     with detWakeCh as the wake channel, then re-Acquire on return — Park
+//     returns with the token already granted, before touching any netstack state.
+//   - Unregister is deferred (runs after the loop, token no longer held).
 func (p *processor) start(wg *sync.WaitGroup) {
 	defer wg.Done()
 	defer p.sleeper.Done()
 
+	// DetVisor: register with the cooperative scheduler before entering the
+	// work loop. Acquire blocks until the scheduler grants the run token; in
+	// non-det mode (p.detSched == nil) both calls are no-ops.
+	//
+	// INVARIANT: no netstack lock is held at this point.
+	if p.detSched != nil {
+		p.detSched.Register(p.detSchedID)
+		defer p.detSched.Unregister(p.detSchedID)
+		p.detSched.Acquire(p.detSchedID)
+	}
+
 	for {
-		switch w := p.sleeper.Fetch(true); {
+		// fetchWaker returns the next asserted waker. In non-deterministic
+		// mode (detSched == nil) this is just sleeper.Fetch(true), which
+		// blocks the goroutine until a waker fires — the original behaviour.
+		//
+		// In deterministic mode, we use a two-phase approach:
+		//   1. sleeper.Fetch(false) — non-blocking: returns immediately if a
+		//      waker is already asserted, nil otherwise.
+		//   2. If nil (no pending work): Park — release the run token and
+		//      sleep until detWakeCh is signalled (by queueEndpoint/close/pause).
+		//      Park returns with the token already re-granted.
+		//   3. sleeper.Fetch(true) — should return immediately because the
+		//      waker that triggered detWakeCh was also asserted; if by some
+		//      rare ordering it is not yet visible, the blocking Fetch is safe
+		//      because we hold the token and the waker will fire shortly.
+		//
+		// INVARIANT: Park is called ONLY after all netstack endpoint locks
+		// have been released (end of the previous iteration). The token is
+		// held throughout the endpoint-processing section. This ordering
+		// matches the task-goroutine protocol (task_run.go, task_block.go).
+		var w *sleep.Waker
+		if p.detSched != nil {
+			// Phase 1: non-blocking check.
+			w = p.sleeper.Fetch(false)
+			if w == nil {
+				// Phase 2: Park until work arrives. external=true because
+				// detWakeCh is signalled by non-task goroutines (queueEndpoint
+				// may be called from interrupt/timer context in netstack).
+				// Over-counting externals is safe; under-counting risks a false
+				// deadlock declaration.
+				//
+				// INVARIANT: no netstack lock held here (all ep processing from
+				// the previous iteration is complete and all ep.mu were released).
+				p.detSched.Park(p.detSchedID, []<-chan struct{}{(<-chan struct{})(p.detWakeCh)}, true)
+				// Drain the wake channel: the scheduler saw len>0 and granted
+				// us the token. Drain so the next Park starts from a clean state.
+				// Safe because only this goroutine receives from detWakeCh.
+				select {
+				case <-p.detWakeCh:
+				default:
+				}
+				// Phase 3: blocking Fetch — should return immediately since
+				// the corresponding waker was asserted when detWakeCh was
+				// signalled (queueEndpoint/close/pause assert both atomically).
+				w = p.sleeper.Fetch(true)
+			}
+		} else {
+			w = p.sleeper.Fetch(true)
+		}
+
+		switch {
 		case w == &p.closeWaker:
 			return
 		case w == &p.pauseWaker:
@@ -351,6 +472,14 @@ func (p *processor) start(wg *sync.WaitGroup) {
 // pause pauses the processor loop.
 func (p *processor) pause() chan struct{} {
 	p.pauseWaker.Assert()
+	// DetVisor: signal detWakeCh so the processor is granted the run token
+	// and can observe the pause waker.
+	if p.detWakeCh != nil {
+		select {
+		case p.detWakeCh <- struct{}{}:
+		default:
+		}
+	}
 	return p.pauseChan
 }
 
@@ -377,11 +506,20 @@ type dispatcher struct {
 	paused bool
 	// +checklocks:mu
 	closed bool
+	// detSched is the deterministic cooperative scheduler used to serialise
+	// processor goroutines. Nil in non-deterministic mode. Stored nosave
+	// because the scheduler is not serialised across checkpoint/restore.
+	detSched stack.TCPDetScheduler `state:"nosave"`
 }
 
 // init initializes a dispatcher and starts the main loop for all the processors
 // owned by this dispatcher.
-func (d *dispatcher) init(rng *rand.Rand, nProcessors int) {
+//
+// sched may be nil (non-deterministic mode). When non-nil, each processor
+// goroutine will register itself as a participant in the cooperative scheduler
+// so that TCP delivery is serialised through the run token. See processor.start
+// for the full invariant documentation.
+func (d *dispatcher) init(rng *rand.Rand, nProcessors int, sched stack.TCPDetScheduler) {
 	d.close()
 	d.wait()
 
@@ -389,6 +527,7 @@ func (d *dispatcher) init(rng *rand.Rand, nProcessors int) {
 	defer d.mu.Unlock()
 
 	d.closed = false
+	d.detSched = sched
 	d.processors = make([]processor, nProcessors)
 	d.hasher = jenkinsHasher{seed: rng.Uint32()}
 	d.startLocked()
@@ -406,6 +545,17 @@ func (d *dispatcher) startLocked() {
 		p.sleeper.AddWaker(&p.pauseWaker)
 		p.pauseChan = make(chan struct{})
 		p.resumeChan = make(chan struct{})
+		// DetVisor: wire up the cooperative scheduler if active. Each
+		// processor gets a stable synthetic ID in the high-bit range so it
+		// cannot collide with task TIDs (which live in the low-integer PID
+		// space). The detWakeCh (buffered, size 1) is the channel that the
+		// scheduler polls (len > 0 ↔ runnable) and that queueEndpoint,
+		// close(), and pause() signal when work arrives.
+		if d.detSched != nil {
+			p.detSched = d.detSched
+			p.detSchedID = processorDetSchedBase + uint64(i+1)
+			p.detWakeCh = make(chan struct{}, 1)
+		}
 		d.wg.Add(1)
 		// NB: sleeper-waker registration must happen synchronously to avoid races
 		// with `close`.  It's possible to pull all this logic into `start`, but

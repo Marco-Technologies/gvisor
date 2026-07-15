@@ -8,6 +8,7 @@ package(
 go_library(
     name = "rand",
     srcs = [
+        "det_reader_linux.go",
         "rand.go",
         "rand_linux.go",
         "rng.go",
@@ -21,6 +22,9 @@ go_library(
 
 go_test(
     name = "rand_test",
-    srcs = ["rng_test.go"],
+    srcs = [
+        "det_reader_linux_test.go",
+        "rng_test.go",
+    ],
     library = ":rand",
 )

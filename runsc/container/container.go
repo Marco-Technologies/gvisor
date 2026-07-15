@@ -428,7 +428,18 @@ func (c *Container) createSubcontainer(conf *config.Config, spec *specs.Spec) er
 		defer tty.Close()
 	}
 
-	if err := c.Sandbox.CreateSubcontainer(conf, c.ID, tty); err != nil {
+	// For non-TTY sub-containers, capture the create-time stdio FDs and
+	// forward them to the sandbox now. Docker wires the container log pipe to
+	// the "runsc create" process (os.Stdin/Stdout/Stderr here), NOT to the
+	// later "runsc start" invocation. If we wait until start, the FDs we get
+	// there point to go-runc's internal cmdOutput buffer, not the log pipe,
+	// causing empty docker logs and a start hang for persistent containers.
+	var stdios []*os.File
+	if tty == nil && !spec.Process.Terminal {
+		stdios = []*os.File{os.Stdin, os.Stdout, os.Stderr}
+	}
+
+	if err := c.Sandbox.CreateSubcontainer(conf, c.ID, tty, stdios); err != nil {
 		return fmt.Errorf("cannot create subcontainer: %w", err)
 	}
 	return nil
